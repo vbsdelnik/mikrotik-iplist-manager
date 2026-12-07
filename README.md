@@ -22,21 +22,25 @@ The preview combines duplicates, nested networks, and adjacent CIDRs where possi
 
 ## RouterOS connection
 
-Use HTTPS via `www-ssl` on RouterOS 7 and a dedicated account with `read,api,rest-api` policies for the prototype. RouterOS REST uses HTTP Basic authentication. Keep the password in an interactive prompt or supply it through `MIKROTIK_PASSWORD` for non-interactive use. [RouterOS REST API](https://manual.mikrotik.com/docs/developer-guides/rest-api/)
+Use HTTPS via `www-ssl` on RouterOS 7 and a dedicated account with `read,api,rest-api` policies for the prototype. RouterOS REST uses HTTP Basic authentication. [RouterOS REST API](https://manual.mikrotik.com/docs/developer-guides/rest-api/)
 
-Copy `config.example.toml` to an ignored local `config.toml` or to a file outside the repository.
+For a new local configuration, copy the template with owner-only permissions. Git ignores `config.toml`.
 
 ```sh
-cp config.example.toml config.toml
-./iplist_manager.py --config config.toml check-router
+install -m 600 config.example.toml config.toml
 ```
 
-Set the connection values before running the check.
+Set the connection values in `config.toml`, then run the check.
+
+```sh
+./iplist_manager.py --config config.toml check-router
+```
 
 | Setting | Value |
 | --- | --- |
 | `routeros.url` | HTTPS URL with the router's DNS name or IP and optional port, such as `https://router.example.net:8443`. Use a name or IP listed in the certificate. |
 | `routeros.username` | Dedicated RouterOS account. |
+| `routeros.password` | Password for the RouterOS account. Required for `check-router`. |
 | `routeros.ca_file` | Optional PEM certificate for a private CA. Relative paths are resolved from the TOML file. The system trust store is used when this is omitted. |
 | `routeros.timeout_seconds` | Network timeout in seconds. Defaults to 10. |
 | `iplist.url` | Optional alternate HTTPS IPList endpoint. Defaults to the public IPList service. |

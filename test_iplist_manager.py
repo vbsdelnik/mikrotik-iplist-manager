@@ -98,11 +98,10 @@ class PrototypeTests(unittest.TestCase):
             path = Path(temp) / "config.toml"
             path.write_text(
                 '[routeros]\nurl = "https://router.example.net:8443"\n'
-                'username = "reader"\nca_file = "router-ca.pem"\ntimeout_seconds = 8\n',
+                'username = "reader"\npassword = "fake-secret"\nca_file = "router-ca.pem"\ntimeout_seconds = 8\n',
                 encoding="utf-8",
             )
             with (
-                patch.dict(app.os.environ, {"MIKROTIK_PASSWORD": "fake-secret"}),
                 patch.object(app.ssl, "create_default_context") as tls,
                 patch.object(app.http.client, "HTTPSConnection") as https,
             ):
@@ -141,12 +140,21 @@ class PrototypeTests(unittest.TestCase):
                     app.check_router({"url": value, "username": "reader"}, Path("config.toml"))
                 request.assert_not_called()
 
+    def test_router_requires_a_password_in_toml_before_connecting(self):
+        for password in (None, "", 42):
+            settings = {"url": "https://router.example.net", "username": "reader"}
+            if password is not None:
+                settings["password"] = password
+            with self.subTest(password=password), patch.object(app, "https_get") as request:
+                with self.assertRaisesRegex(app.ManagerError, r"routeros\.password"):
+                    app.check_router(settings, Path("config.toml"))
+                request.assert_not_called()
+
     def test_router_authentication_error_keeps_response_body_out_of_output(self):
-        settings = {"url": "https://router.example.net", "username": "reader"}
-        with (
-            patch.dict(app.os.environ, {"MIKROTIK_PASSWORD": "fake-secret"}),
-            patch.object(app.http.client, "HTTPSConnection") as https,
-        ):
+        settings = {
+            "url": "https://router.example.net", "username": "reader", "password": "fake-secret"
+        }
+        with patch.object(app.http.client, "HTTPSConnection") as https:
             response = https.return_value.getresponse.return_value
             response.status = 401
             with self.assertRaisesRegex(app.ManagerError, "HTTP 401") as error:
@@ -156,11 +164,10 @@ class PrototypeTests(unittest.TestCase):
             https.return_value.close.assert_called_once()
 
     def test_router_redirect_does_not_forward_credentials(self):
-        settings = {"url": "https://router.example.net", "username": "reader"}
-        with (
-            patch.dict(app.os.environ, {"MIKROTIK_PASSWORD": "fake-secret"}),
-            patch.object(app.http.client, "HTTPSConnection") as https,
-        ):
+        settings = {
+            "url": "https://router.example.net", "username": "reader", "password": "fake-secret"
+        }
+        with patch.object(app.http.client, "HTTPSConnection") as https:
             connection = https.return_value
             connection.getresponse.return_value.status = 302
             with self.assertRaisesRegex(app.ManagerError, "HTTP 302"):

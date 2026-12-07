@@ -4,11 +4,9 @@
 
 import argparse
 import base64
-import getpass
 import http.client
 from ipaddress import IPv4Network, collapse_addresses
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -168,6 +166,9 @@ def check_router(settings, config_path):
     username = settings.get("username")
     if not isinstance(username, str) or not username.strip() or ":" in username:
         raise ManagerError("routeros.username must be set and must not contain a colon")
+    password = settings.get("password")
+    if not isinstance(password, str) or not password:
+        raise ManagerError("routeros.password must be a non-empty string in the TOML file")
     timeout = settings.get("timeout_seconds", 10)
     if type(timeout) is not int or timeout < 1:
         raise ManagerError("routeros.timeout_seconds must be a positive integer")
@@ -179,12 +180,6 @@ def check_router(settings, config_path):
     else:
         ca_path = config_path.parent / Path(ca_file).expanduser()
         context = ssl.create_default_context(cafile=str(ca_path))
-
-    password = os.environ.get("MIKROTIK_PASSWORD")
-    if password is None and sys.stdin.isatty():
-        password = getpass.getpass("RouterOS password: ")
-    if not password:
-        raise ManagerError("Enter a RouterOS password at a terminal or set MIKROTIK_PASSWORD")
 
     token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
     query = urlencode({"list": LIST_NAME, ".proplist": "list,address"})
@@ -256,7 +251,7 @@ def main(argv=None):
                 raise ManagerError("IPList returned categories outside the requested set")
         print(json.dumps(preview(networks, categories), indent=2))
         return 0
-    except (ManagerError, OSError, UnicodeError, tomllib.TOMLDecodeError, EOFError) as error:
+    except (ManagerError, OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
 
