@@ -18,6 +18,8 @@ The prototype runs on demand with Python 3.11 or later and uses the standard lib
 ./iplist_manager.py preview --file ip-list-compress.txt
 ```
 
+Run `./iplist_manager.py --help` for examples or `./iplist_manager.py COMMAND --help` for command-specific options. Put `--config FILE` before the command.
+
 The preview combines duplicates, nested networks, and adjacent CIDRs where possible. It compares IPv4 address ranges before and after aggregation to verify that the exact set of covered addresses is preserved. The live preview uses IPList's MikroTik CIDRv4 export, including IPList's default substitutions. [IPList](https://github.com/rekryt/iplist)
 
 ## RouterOS connection

@@ -207,15 +207,69 @@ def check_router(settings, config_path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, help="path to a TOML configuration file")
-    commands = parser.add_subparsers(dest="command", required=True)
-    categories_parser = commands.add_parser("categories", help="list IPv4 categories")
-    preview_parser = commands.add_parser("preview", help="print the proposed list as JSON")
+    program = "./iplist_manager.py"
+    parser = argparse.ArgumentParser(
+        prog=program,
+        usage="%(prog)s [--config FILE] COMMAND [OPTIONS]",
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Build an IPv4 destination list from IPList categories.\n\n"
+            "Commands:\n"
+            "  categories     Show available categories.\n"
+            f"  preview        Build the proposed {LIST_NAME} list and print it as JSON.\n"
+            f"  check-router   Test RouterOS read access and count entries in {LIST_NAME}."
+        ),
+        epilog=(
+            "Examples:\n"
+            f"  {program} categories\n"
+            f"  {program} preview ai youtube\n"
+            f"  {program} preview --file ip-list-compress.txt\n"
+            f"  {program} --config config.toml check-router\n\n"
+            f"Run {program} COMMAND --help for command-specific options."
+        ),
+    )
+    global_options = parser.add_argument_group("Global options")
+    global_options.add_argument("-h", "--help", action="help", help="Show this help and exit.")
+    global_options.add_argument(
+        "--config",
+        type=Path,
+        metavar="FILE",
+        help="Read settings from a TOML file. Required for check-router.",
+    )
+    commands = parser.add_subparsers(
+        dest="command", required=True, prog=program, help=argparse.SUPPRESS
+    )
+    categories_parser = commands.add_parser(
+        "categories",
+        description="Show IPv4 categories available from IPList or a saved MikroTik export.",
+    )
+    preview_parser = commands.add_parser(
+        "preview",
+        description=(
+            f"Build the proposed {LIST_NAME} list and print it as JSON. "
+            "For a live IPList request, specify at least one category. With --file, "
+            "omit categories to include all categories in the export."
+        ),
+    )
     for command in (categories_parser, preview_parser):
-        command.add_argument("--file", type=Path, help="read a saved IPList MikroTik export")
-    preview_parser.add_argument("categories", nargs="*", help="categories to include")
-    commands.add_parser("check-router", help="read the current iplist-vpn list over HTTPS")
+        command.add_argument(
+            "--file",
+            type=Path,
+            metavar="FILE",
+            help="Read a saved IPList MikroTik export instead of fetching live data.",
+        )
+    preview_parser.add_argument(
+        "categories", nargs="*", metavar="CATEGORY", help="IPv4 category names to include."
+    )
+    commands.add_parser(
+        "check-router",
+        usage=f"{program} --config FILE check-router [--help]",
+        description=(
+            f"Read {LIST_NAME} over HTTPS and report its entry count. "
+            "Use --config FILE before check-router to specify the RouterOS settings."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
