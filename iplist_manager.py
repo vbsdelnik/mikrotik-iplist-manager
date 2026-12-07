@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+
 """Preview IPv4 destination lists and check read access to RouterOS."""
 
 import argparse

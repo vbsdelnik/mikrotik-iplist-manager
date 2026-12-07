@@ -13,9 +13,9 @@ The prototype runs on demand with Python 3.11 or later and uses the standard lib
 | `--config FILE check-router` | Read `iplist-vpn` over RouterOS REST and report the entry count. |
 
 ```sh
-python3 iplist_manager.py categories
-python3 iplist_manager.py preview ai youtube
-python3 iplist_manager.py preview --file ip-list-compress.txt
+./iplist_manager.py categories
+./iplist_manager.py preview ai youtube
+./iplist_manager.py preview --file ip-list-compress.txt
 ```
 
 The preview combines duplicates, nested networks, and adjacent CIDRs where possible. It compares IPv4 address ranges before and after aggregation to verify that the exact set of covered addresses is preserved. The live preview uses IPList's MikroTik CIDRv4 export, including IPList's default substitutions. [IPList](https://github.com/rekryt/iplist)
@@ -28,7 +28,7 @@ Copy `config.example.toml` to an ignored local `config.toml` or to a file outsid
 
 ```sh
 cp config.example.toml config.toml
-python3 iplist_manager.py --config config.toml check-router
+./iplist_manager.py --config config.toml check-router
 ```
 
 Set the connection values before running the check.
@@ -44,7 +44,7 @@ Set the connection values before running the check.
 ## Tests
 
 ```sh
-python3 -m unittest -v
+./test_iplist_manager.py -v
 ```
 
 The unit tests use sample exports and mock HTTP responses, so they can run offline.
