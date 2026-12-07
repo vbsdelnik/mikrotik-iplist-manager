@@ -1,0 +1,8 @@
+[routeros]
+url = "https://router.example.net:443"
+username = "iplist-reader"
+timeout_seconds = 10
+# ca_file = "router-ca.pem"
+
+[iplist]
+url = "https://iplist.opencck.org/"

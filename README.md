@@ -1,21 +1,62 @@
 # mikrotik-iplist-manager
 
-A command-line tool for Linux that builds an IPv4 destination address list from selected IPList categories and maintains it on MikroTik as `iplist-vpn`. RouterOS can use this list as a destination match in separately configured policy-based routing (PBR) rules.
+A command-line tool for Linux that builds an IPv4 destination address list from selected IPList categories. The target MikroTik address list is `iplist-vpn`. RouterOS can use this list as a destination match in separately configured policy-based routing (PBR) rules.
+
+## Prototype
+
+The prototype runs on demand with Python 3.11 or later and uses the standard library. It can list categories, build and verify a proposed address list, and check read access to RouterOS.
+
+| Command | Description |
+| --- | --- |
+| `categories [--file FILE]` | List categories with IPv4 entries from IPList or a saved MikroTik export. |
+| `preview [--file FILE] [CATEGORY ...]` | Generate JSON with the proposed CIDRs and coverage statistics. A local export defaults to all its categories. A live request requires at least one category. |
+| `--config FILE check-router` | Read `iplist-vpn` over RouterOS REST and report the entry count. |
+
+```sh
+python3 iplist_manager.py categories
+python3 iplist_manager.py preview ai youtube
+python3 iplist_manager.py preview --file ip-list-compress.txt
+```
+
+The preview combines duplicates, nested networks, and adjacent CIDRs where possible. It compares IPv4 address ranges before and after aggregation to verify that the exact set of covered addresses is preserved. The live preview uses IPList's MikroTik CIDRv4 export, including IPList's default substitutions. [IPList](https://github.com/rekryt/iplist)
+
+## RouterOS connection
+
+Use HTTPS via `www-ssl` on RouterOS 7 and a dedicated account with `read,api,rest-api` policies for the prototype. RouterOS REST uses HTTP Basic authentication. Keep the password in an interactive prompt or supply it through `MIKROTIK_PASSWORD` for non-interactive use. [RouterOS REST API](https://manual.mikrotik.com/docs/developer-guides/rest-api/)
+
+Copy `config.example.toml` to an ignored local `config.toml` or to a file outside the repository.
+
+```sh
+cp config.example.toml config.toml
+python3 iplist_manager.py --config config.toml check-router
+```
+
+Set the connection values before running the check.
+
+| Setting | Value |
+| --- | --- |
+| `routeros.url` | HTTPS URL with the router's DNS name or IP and optional port, such as `https://router.example.net:8443`. Use a name or IP listed in the certificate. |
+| `routeros.username` | Dedicated RouterOS account. |
+| `routeros.ca_file` | Optional PEM certificate for a private CA. Relative paths are resolved from the TOML file. The system trust store is used when this is omitted. |
+| `routeros.timeout_seconds` | Network timeout in seconds. Defaults to 10. |
+| `iplist.url` | Optional alternate HTTPS IPList endpoint. Defaults to the public IPList service. |
+
+## Tests
+
+```sh
+python3 -m unittest -v
+```
+
+The unit tests use sample exports and mock HTTP responses, so they can run offline.
 
 ## Planned commands
 
 | Command | Description |
 | --- | --- |
-| `categories` | List the categories available from IPList. |
 | `status` | Show enabled categories and verify the address list on MikroTik. |
-| `enable <category> [<category> ...]` | Fetch newly enabled categories and rebuild the combined list. |
-| `disable <category> [<category> ...]` | Rebuild the combined list from cached data for the remaining categories. |
+| `enable CATEGORY [CATEGORY ...]` | Fetch newly enabled categories and apply the combined list. |
+| `disable CATEGORY [CATEGORY ...]` | Rebuild and apply the list from cached data for the remaining categories. |
 | `disable --all` | Remove all entries managed by the tool. |
-| `preview` | Show proposed changes without writing to MikroTik. |
 | `sync` | Fetch fresh data for all enabled categories and update the list. |
 
-Run commands on demand. Each `enable` or `disable` invocation can process multiple categories together. A destination stays in the list as long as it belongs to at least one enabled category.
-
-## Address-list updates
-
-The tool combines IPv4 networks and reduces the number of CIDR entries while preserving the exact set of covered addresses. Before applying changes, it validates the input and saves a snapshot of the managed entries. It updates only the entries it owns in `iplist-vpn`. [IPList data source](https://github.com/rekryt/iplist)
+Before applying an update, the write workflow will validate the input and save a snapshot of the managed entries for recovery. Updates will be limited to entries owned by the tool in `iplist-vpn`.

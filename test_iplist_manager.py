@@ -1,0 +1,170 @@
+import base64
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+import iplist_manager as app
+
+
+EXPORT = """
+/ip firewall address-list remove [find list="ai_cidr4" dynamic=no];
+:delay 5s
+/ip firewall address-list
+add list=ai_cidr4 address=192.0.2.0/25 comment=ai.example
+add list=ai_cidr4 address=192.0.2.10 comment=duplicate.example;
+/ip firewall address-list
+add list="youtube_cidr4" address="192.0.2.128/25" comment="Video example";
+"""
+
+
+class PrototypeTests(unittest.TestCase):
+    def invoke(self, *args):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = app.main(args)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_preview_collapses_duplicates_nested_and_adjacent_networks(self):
+        plan = app.preview(app.parse_export(EXPORT), {"youtube", "ai"})
+        self.assertEqual(plan["address_list"], "iplist-vpn")
+        self.assertEqual(plan["categories"], {"ai": 2, "youtube": 1})
+        self.assertEqual(plan["input_entries"], 3)
+        self.assertEqual(plan["cidrs"], ["192.0.2.0/24"])
+        self.assertEqual(plan["covered_ipv4_addresses"], 256)
+
+    def test_preview_does_not_fill_gaps(self):
+        export = (
+            "add list=ai_cidr4 address=192.0.2.0/26\n"
+            "add list=ai_cidr4 address=192.0.2.128/26"
+        )
+        plan = app.preview(app.parse_export(export), {"ai"})
+        self.assertEqual(plan["cidrs"], ["192.0.2.0/26", "192.0.2.128/26"])
+        self.assertEqual(plan["covered_ipv4_addresses"], 128)
+
+    def test_invalid_export_is_rejected(self):
+        for value in ("999.0.0.1", "2001:db8::/32", "192.0.2.1/24"):
+            with self.subTest(value=value), self.assertRaisesRegex(app.ManagerError, "line 1"):
+                app.parse_export(f"add list=ai_cidr4 address={value}")
+        for text in ("", ":delay 5s", "# Error: invalid request"):
+            with self.subTest(text=text), self.assertRaises(app.ManagerError):
+                app.parse_export(text)
+
+    def test_catalog_lists_groups_with_ipv4_entries(self):
+        with patch.object(app, "fetch_iplist", return_value="youtube\nai\nai\n") as fetch:
+            self.assertEqual(self.invoke("categories"), (0, "ai\nyoutube\n", ""))
+        options = dict(fetch.call_args.args[1])
+        self.assertEqual(options, {"format": "custom", "data": "cidr4", "template": "{group}"})
+
+    def test_local_export_does_not_use_the_network(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "https_get") as fetch:
+            path = Path(temp) / "export.rsc"
+            path.write_text(EXPORT, encoding="utf-8-sig")
+            self.assertEqual(self.invoke("categories", "--file", str(path)), (0, "ai\nyoutube\n", ""))
+            code, out, error = self.invoke("preview", "--file", str(path))
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
+            code, out, error = self.invoke("preview", "--file", str(path), "missing")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("No IPv4 entries for: missing", error)
+            fetch.assert_not_called()
+
+    def test_online_preview_queries_only_selected_groups(self):
+        with patch.object(app, "https_get", return_value=EXPORT) as fetch:
+            code, out, error = self.invoke("preview", "youtube", "ai", "ai")
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
+        target = urlsplit(fetch.call_args.args[1])
+        self.assertEqual(
+            parse_qs(target.query),
+            {"format": ["mikrotik"], "data": ["cidr4"], "group": ["ai", "youtube"]},
+        )
+
+    def test_online_preview_rejects_an_unrequested_group(self):
+        with patch.object(app, "fetch_iplist", return_value=EXPORT):
+            code, out, error = self.invoke("preview", "ai")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("outside the requested set", error)
+
+    def test_router_check_uses_verified_https_and_get_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.toml"
+            path.write_text(
+                '[routeros]\nurl = "https://router.example.net:8443"\n'
+                'username = "reader"\nca_file = "router-ca.pem"\ntimeout_seconds = 8\n',
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(app.os.environ, {"MIKROTIK_PASSWORD": "fake-secret"}),
+                patch.object(app.ssl, "create_default_context") as tls,
+                patch.object(app.http.client, "HTTPSConnection") as https,
+            ):
+                connection = https.return_value
+                response = connection.getresponse.return_value
+                response.status = 200
+                response.read.return_value = b'[{"list":"iplist-vpn","address":"192.0.2.0/24"}]'
+                code, out, error = self.invoke("--config", str(path), "check-router")
+            self.assertEqual(code, 0)
+            self.assertIn("iplist-vpn: 1 entries", out)
+            self.assertEqual(error, "")
+            tls.assert_called_once_with(cafile=str(path.parent / "router-ca.pem"))
+            https.assert_called_once_with(
+                "router.example.net", 8443, timeout=8, context=tls.return_value
+            )
+            method, target = connection.request.call_args.args
+            headers = connection.request.call_args.kwargs["headers"]
+            self.assertEqual(method, "GET")
+            self.assertEqual(urlsplit(target).path, "/rest/ip/firewall/address-list")
+            self.assertEqual(
+                parse_qs(urlsplit(target).query),
+                {"list": ["iplist-vpn"], ".proplist": ["list,address"]},
+            )
+            credentials = base64.b64decode(headers["Authorization"].removeprefix("Basic "))
+            self.assertEqual(credentials, b"reader:fake-secret")
+            connection.close.assert_called_once()
+
+    def test_router_rejects_unsafe_urls_before_authentication(self):
+        for value in (
+            "http://router.example.net",
+            "https://reader:password@router.example.net",
+            "https://router.example.net/rest",
+        ):
+            with self.subTest(url=value), patch.object(app, "https_get") as request:
+                with self.assertRaises(app.ManagerError):
+                    app.check_router({"url": value, "username": "reader"}, Path("config.toml"))
+                request.assert_not_called()
+
+    def test_router_authentication_error_keeps_response_body_out_of_output(self):
+        settings = {"url": "https://router.example.net", "username": "reader"}
+        with (
+            patch.dict(app.os.environ, {"MIKROTIK_PASSWORD": "fake-secret"}),
+            patch.object(app.http.client, "HTTPSConnection") as https,
+        ):
+            response = https.return_value.getresponse.return_value
+            response.status = 401
+            with self.assertRaisesRegex(app.ManagerError, "HTTP 401") as error:
+                app.check_router(settings, Path("config.toml"))
+            self.assertNotIn("fake-secret", str(error.exception))
+            response.read.assert_not_called()
+            https.return_value.close.assert_called_once()
+
+    def test_router_redirect_does_not_forward_credentials(self):
+        settings = {"url": "https://router.example.net", "username": "reader"}
+        with (
+            patch.dict(app.os.environ, {"MIKROTIK_PASSWORD": "fake-secret"}),
+            patch.object(app.http.client, "HTTPSConnection") as https,
+        ):
+            connection = https.return_value
+            connection.getresponse.return_value.status = 302
+            with self.assertRaisesRegex(app.ManagerError, "HTTP 302"):
+                app.check_router(settings, Path("config.toml"))
+            connection.request.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
