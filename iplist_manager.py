@@ -271,6 +271,10 @@ def main(argv=None):
             "Use --config FILE before check-router to specify the RouterOS settings."
         ),
     )
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        parser.print_help()
+        return 0
     args = parser.parse_args(argv)
 
     try:

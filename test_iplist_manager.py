@@ -32,6 +32,12 @@ class PrototypeTests(unittest.TestCase):
             code = app.main(args)
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_no_arguments_prints_help_and_exits_successfully(self):
+        code, out, error = self.invoke()
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("Commands:", out)
+        self.assertIn("Examples:", out)
+
     def test_preview_collapses_duplicates_nested_and_adjacent_networks(self):
         plan = app.preview(app.parse_export(EXPORT), {"youtube", "ai"})
         self.assertEqual(plan["address_list"], "iplist-vpn")
