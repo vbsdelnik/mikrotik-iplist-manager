@@ -15,6 +15,11 @@ The prototype runs on demand with Python 3.11 or later and uses the standard lib
 ```sh
 ./iplist_manager.py categories
 ./iplist_manager.py preview ai youtube
+```
+
+Use `--file` with `categories` or `preview` to work offline or reproduce a result from a saved IPList export in MikroTik format. The option takes the input file path. The preview prints JSON to standard output.
+
+```sh
 ./iplist_manager.py preview --file ip-list-compress.txt
 ```
 

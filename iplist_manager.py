@@ -224,8 +224,9 @@ def main(argv=None):
             "Examples:\n"
             f"  {program} categories\n"
             f"  {program} preview ai youtube\n"
-            f"  {program} preview --file ip-list-compress.txt\n"
             f"  {program} --config config.toml check-router\n\n"
+            "Offline preview from a saved IPList export in MikroTik format:\n"
+            f"  {program} preview --file ip-list-compress.txt\n\n"
             f"Run {program} COMMAND --help for command-specific options."
         ),
     )
@@ -257,7 +258,7 @@ def main(argv=None):
             "--file",
             type=Path,
             metavar="FILE",
-            help="Read a saved IPList MikroTik export instead of fetching live data.",
+            help="Use a saved IPList export in MikroTik format as offline input.",
         )
     preview_parser.add_argument(
         "categories", nargs="*", metavar="CATEGORY", help="IPv4 category names to include."
