@@ -44,7 +44,7 @@ A static entry is managed when its comment is exactly `iplist-manager`. Manual a
 
 ## Apply a checked report
 
-Review the output from `check`, then apply its report:
+Review the output from `check`, then pass the path to its report explicitly. The default output from `check` is `logs/check.json`.
 
 ```sh
 ./iplist_manager.py --config config.toml apply --report logs/check.json

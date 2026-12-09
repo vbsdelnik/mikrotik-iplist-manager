@@ -23,6 +23,9 @@ LIST_NAME = "iplist-vpn"
 MANAGED_COMMENT = "iplist-manager"
 PREVIEW_REPORT = Path("logs/preview.json")
 CHECK_REPORT = Path("logs/check.json")
+CREATE_PREVIEW = "Run ./iplist_manager.py preview ai youtube to create logs/preview.json."
+CREATE_CHECK = "Run ./iplist_manager.py --config config.toml check to create logs/check.json."
+APPLY_CHECK = "Run ./iplist_manager.py --config config.toml apply --report logs/check.json."
 ROUTER_LIST_PATH = "/rest/ip/firewall/address-list"
 ROUTER_LIST_FIELDS = ".id,list,address,comment,disabled,dynamic"
 CATEGORY = re.compile(r"[a-zA-Z0-9_-]+")
@@ -300,13 +303,23 @@ def remove_router_entry(url, options, row):
     https_request(url, f"{ROUTER_LIST_PATH}/{row['.id']}", "RouterOS", **options, method="DELETE")
 
 
-def read_report(path):
+def read_report(path, *, next_step):
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as error:
+        raise ManagerError(f"Report file not found: {path}. {next_step}") from error
+    except (OSError, UnicodeError) as error:
+        raise ManagerError(f"Could not read report {path}: {error}. {next_step}") from error
+
+    try:
+        report = json.loads(text)
     except json.JSONDecodeError as error:
-        raise ManagerError(f"Invalid JSON report: {path}") from error
+        raise ManagerError(
+            f"Invalid JSON in {path} at line {error.lineno}, column {error.colno}: "
+            f"{error.msg}. {next_step}"
+        ) from error
     if not isinstance(report, dict) or report.get("address_list") != LIST_NAME:
-        raise ManagerError(f"The report must target {LIST_NAME}: {path}")
+        raise ManagerError(f"Report {path} must target {LIST_NAME}. {next_step}")
     cidrs = report.get("cidrs")
     if not isinstance(cidrs, list) or not cidrs or any(not isinstance(cidr, str) for cidr in cidrs):
         raise ManagerError("The preview report must contain at least one IPv4 CIDR")
@@ -342,11 +355,16 @@ def restore_managed_list(url, options, before, attempted_adds):
 
 
 def apply_report(settings, config_path, report_path):
+    report = read_report(report_path, next_step=CREATE_CHECK)
+    if not isinstance(report.get("router_diff"), dict) or not isinstance(report.get("router_url"), str):
+        raise ManagerError(f"Report {report_path} has no RouterOS comparison. {CREATE_CHECK}")
     url, options = router_connection(settings, config_path)
     target = url.geturl().rstrip("/")
-    report = read_report(report_path)
-    if report.get("router_url") != target or not isinstance(report.get("router_diff"), dict):
-        raise ManagerError("Run check for this RouterOS URL before applying the report")
+    if report["router_url"] != target:
+        raise ManagerError(
+            f"Report {report_path} targets a different router. "
+            "Run check with the same configuration file you use for apply."
+        )
     cidrs = report["cidrs"]
     log_dir = PREVIEW_REPORT.parent
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -425,7 +443,7 @@ def print_preview_summary(plan):
 
 
 def check_report(settings, config_path, report_path):
-    plan = read_report(report_path)
+    plan = read_report(report_path, next_step=CREATE_PREVIEW)
     rows = read_router_list(settings, config_path, properties=ROUTER_LIST_FIELDS)
     plan["router_url"] = https_url(settings["url"], "routeros.url").geturl().rstrip("/")
     diff = compare_router_list(plan["cidrs"], rows)
@@ -523,15 +541,22 @@ def main(argv=None):
         help="Path to the preview report (default: logs/preview.json).",
     )
     apply_parser = commands.add_parser(
-        "apply", description="Apply a saved check report and verify RouterOS."
+        "apply",
+        usage=f"{program} --config FILE apply --report FILE",
+        description="Apply a saved check report and verify RouterOS.",
+        epilog=APPLY_CHECK,
     )
-    apply_parser.add_argument("--report", type=Path, metavar="FILE", required=True,
-                              help="Path to the reviewed check report (usually logs/check.json).")
+    apply_parser.add_argument(
+        "--report", type=Path, metavar="FILE",
+        help="Required path to the reviewed check report (usually logs/check.json).",
+    )
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         parser.print_help()
         return 0
     args = parser.parse_args(argv)
+    if args.command == "apply" and args.report is None:
+        apply_parser.error(f"Specify the checked report with --report. {APPLY_CHECK}")
 
     try:
         if args.command in ("check", "apply") and args.config is None:

@@ -218,6 +218,50 @@ class PrototypeTests(unittest.TestCase):
         self.assertIn("Use --config FILE before check", error)
         get.assert_not_called()
 
+    def test_check_and_apply_explain_missing_reports_before_network_access(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.toml"
+            config.write_text("", encoding="utf-8")
+            preview = Path(temp) / "logs" / "preview.json"
+            wrong_path = Path(temp) / "logs" / "apply.rep"
+            with patch.object(app, "PREVIEW_REPORT", preview), patch.object(app, "https_get") as get:
+                for args, path, hint in (
+                    (("check",), preview, "preview ai youtube"),
+                    (("apply", "--report", str(wrong_path)), wrong_path, "check to create logs/check.json"),
+                ):
+                    with self.subTest(command=args[0]):
+                        code, out, error = self.invoke("--config", str(config), *args)
+                        self.assertEqual((code, out), (1, ""))
+                        self.assertIn(f"Report file not found: {path}", error)
+                        self.assertIn(hint, error)
+            get.assert_not_called()
+
+    def test_apply_without_report_prints_an_example(self):
+        error = io.StringIO()
+        with redirect_stderr(error), self.assertRaises(SystemExit) as exit:
+            app.main(["--config", "config.toml", "apply"])
+        self.assertEqual(exit.exception.code, 2)
+        self.assertIn("Specify the checked report with --report.", error.getvalue())
+        self.assertIn("apply --report logs/check.json", error.getvalue())
+
+    def test_report_errors_explain_invalid_json_and_an_unchecked_plan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.toml"
+            config.write_text("", encoding="utf-8")
+            report = Path(temp) / "report.json"
+            report.write_text("{", encoding="utf-8")
+            code, out, error = self.invoke("--config", str(config), "check", "--report", str(report))
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("at line 1, column 2", error)
+            report.write_text(
+                json.dumps({"address_list": "iplist-vpn", "cidrs": ["192.0.2.0/24"]}),
+                encoding="utf-8",
+            )
+            code, out, error = self.invoke("--config", str(config), "apply", "--report", str(report))
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("has no RouterOS comparison", error)
+            self.assertIn("check to create logs/check.json", error)
+
     def test_apply_updates_managed_rows_and_is_safe_to_repeat(self):
         self.exercise_apply()
 
