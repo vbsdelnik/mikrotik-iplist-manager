@@ -12,12 +12,14 @@ import re
 import shlex
 import ssl
 import sys
+from tempfile import NamedTemporaryFile
 import tomllib
 from urllib.parse import urlencode, urlsplit
 
 IPLIST_URL = "https://iplist.opencck.org/"
 LIST_NAME = "iplist-vpn"
 MANAGED_COMMENT = "iplist-manager"
+PREVIEW_REPORT = Path("logs/preview.json")
 CATEGORY = re.compile(r"[a-zA-Z0-9_-]+")
 EXPORT_HEADER = re.compile(
     r'/ip firewall address-list remove \[find list="[a-zA-Z0-9_-]+_cidr4" dynamic=no\];?'
@@ -250,6 +252,36 @@ def compare_router_list(cidrs, rows):
     }
 
 
+def save_preview_report(plan):
+    PREVIEW_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    file = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=PREVIEW_REPORT.parent, delete=False
+    )
+    temporary_path = Path(file.name)
+    try:
+        with file:
+            json.dump(plan, file, indent=2)
+            file.write("\n")
+        temporary_path.replace(PREVIEW_REPORT)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def print_preview_summary(plan):
+    print(f"Address list: {plan['address_list']}")
+    categories = ", ".join(plan["categories"])
+    print(f"Categories ({len(plan['categories'])}): {categories}")
+    print(f"CIDR entries: {plan['input_entries']:,} input, {plan['output_entries']:,} proposed")
+    print(f"IPv4 address coverage: {plan['covered_ipv4_addresses']:,}")
+    if "router_diff" in plan:
+        diff = plan["router_diff"]
+        print(
+            f"RouterOS plan: {len(diff['add']):,} to add, {len(diff['remove']):,} to remove, "
+            f"{len(diff['keep']):,} to keep, {len(diff['unmanaged']):,} unmanaged"
+        )
+    print(f"Full report: {PREVIEW_REPORT}")
+
+
 def main(argv=None):
     program = "./iplist_manager.py"
     parser = argparse.ArgumentParser(
@@ -261,7 +293,7 @@ def main(argv=None):
             "Build an IPv4 destination list from IPList categories.\n\n"
             "Commands:\n"
             "  categories     Show available categories.\n"
-            f"  preview        Build the proposed {LIST_NAME} list and print it as JSON.\n"
+            f"  preview        Summarize the proposed {LIST_NAME} list and save a report.\n"
             f"  check-router   Test RouterOS read access and count entries in {LIST_NAME}."
         ),
         epilog=(
@@ -293,7 +325,7 @@ def main(argv=None):
     preview_parser = commands.add_parser(
         "preview",
         description=(
-            f"Build the proposed {LIST_NAME} list and print it as JSON. "
+            f"Summarize the proposed {LIST_NAME} list and save a JSON report. "
             "For a live IPList request, specify at least one category. With --file, "
             "omit categories to include all categories in the export."
         ),
@@ -309,6 +341,11 @@ def main(argv=None):
         "--against-router",
         action="store_true",
         help="Compare the preview with the live MikroTik list over HTTPS. Requires --config.",
+    )
+    preview_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the full JSON report to stdout instead of saving it to logs/preview.json.",
     )
     preview_parser.add_argument(
         "categories", nargs="*", metavar="CATEGORY", help="IPv4 category names to include."
@@ -368,7 +405,11 @@ def main(argv=None):
                 properties=".id,list,address,comment,disabled,dynamic",
             )
             plan["router_diff"] = compare_router_list(plan["cidrs"], rows)
-        print(json.dumps(plan, indent=2))
+        if args.json:
+            print(json.dumps(plan, indent=2))
+        else:
+            save_preview_report(plan)
+            print_preview_summary(plan)
         return 0
     except (ManagerError, OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
         print(f"Error: {error}", file=sys.stderr)

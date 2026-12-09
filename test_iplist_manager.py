@@ -74,7 +74,7 @@ class PrototypeTests(unittest.TestCase):
             path = Path(temp) / "export.rsc"
             path.write_text(EXPORT, encoding="utf-8-sig")
             self.assertEqual(self.invoke("categories", "--file", str(path)), (0, "ai\nyoutube\n", ""))
-            code, out, error = self.invoke("preview", "--file", str(path))
+            code, out, error = self.invoke("preview", "--json", "--file", str(path))
             self.assertEqual((code, error), (0, ""))
             self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
             code, out, error = self.invoke("preview", "--file", str(path), "missing")
@@ -84,7 +84,7 @@ class PrototypeTests(unittest.TestCase):
 
     def test_online_preview_queries_only_selected_groups(self):
         with patch.object(app, "https_get", return_value=EXPORT) as fetch:
-            code, out, error = self.invoke("preview", "youtube", "ai", "ai")
+            code, out, error = self.invoke("preview", "--json", "youtube", "ai", "ai")
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
         target = urlsplit(fetch.call_args.args[1])
@@ -167,7 +167,8 @@ class PrototypeTests(unittest.TestCase):
                         "comment": "iplist-manager"}]
             with patch.object(app, "https_get", return_value=json.dumps(managed)) as get:
                 code, out, error = self.invoke(
-                    "--config", str(config), "preview", "--against-router", "--file", str(export)
+                    "--config", str(config), "preview", "--against-router", "--json",
+                    "--file", str(export),
                 )
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(json.loads(out)["router_diff"], {
@@ -177,6 +178,26 @@ class PrototypeTests(unittest.TestCase):
         self.assertEqual(parse_qs(urlsplit(get.call_args.args[1]).query), {
             "list": ["iplist-vpn"], ".proplist": [".id,list,address,comment,disabled,dynamic"]
         })
+
+    def test_preview_prints_counts_and_saves_details_by_default(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.toml"
+            config.write_text("", encoding="utf-8")
+            report = Path(temp) / "logs" / "preview.json"
+            with (
+                patch.object(app, "PREVIEW_REPORT", report),
+                patch.object(app, "fetch_iplist", return_value=EXPORT),
+                patch.object(app, "read_router_list", return_value=[]),
+            ):
+                code, out, error = self.invoke(
+                    "--config", str(config), "preview", "--against-router", "ai", "youtube"
+                )
+            payload = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("RouterOS plan: 1 to add, 0 to remove, 0 to keep, 0 unmanaged", out)
+        self.assertIn(f"Full report: {report}", out)
+        self.assertNotIn("192.0.2.0/24", out)
+        self.assertEqual(payload["router_diff"]["add"], ["192.0.2.0/24"])
 
     def test_preview_against_router_requires_config_before_network_access(self):
         with patch.object(app, "https_get") as get:
