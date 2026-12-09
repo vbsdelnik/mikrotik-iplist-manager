@@ -15,9 +15,9 @@ The tool runs on demand with Python 3.11 or later and uses the standard library.
 | Command | Description |
 | --- | --- |
 | `categories [--file FILE]` | List categories from IPList or a saved MikroTik export. |
-| `get [--input FILE] [--json] [CATEGORY ...]` | Build `ip-list.json` from IPList or a saved MikroTik export. |
-| `--config FILE check [--input FILE]` | Read `ip-list.json`, compare it with MikroTik, and write `deploy.json`. |
-| `--config FILE apply [--input FILE]` | Read `deploy.json`, apply the checked changes, and verify the resulting list. |
+| `get [--input FILE] [--json] [CATEGORY ...]` | Build `json/ip-list.json` from IPList or a saved MikroTik export. |
+| `--config FILE check [--input FILE]` | Read `json/ip-list.json`, compare it with MikroTik, and write `json/deploy.json`. |
+| `--config FILE apply [--input FILE]` | Read `json/deploy.json`, apply the checked changes, and verify the resulting list. |
 | `--config FILE check-router` | Test RouterOS read access and show the address-list entry count. |
 
 Run `./iplist_manager.py` for examples or `./iplist_manager.py COMMAND --help` for command options. Put `--config FILE` before the command.
@@ -33,24 +33,24 @@ With no `--input`, `get` downloads IPList's MikroTik CIDRv4 export and requires 
 
 The first command includes all categories in the file. The second includes only `ai` and `youtube`. Both modes aggregate overlapping and adjacent CIDRs and verify that the exact IPv4 coverage is preserved. [IPList](https://github.com/rekryt/iplist)
 
-By default, `get` prints a summary and writes `ip-list.json` in the current directory. With `--json`, it prints the full list and metadata to standard output. Redirect that output to a file if you want to pass it to `check`.
+By default, `get` prints a summary and writes `json/ip-list.json` under the current directory. With `--json`, it prints the full list and metadata to standard output. Redirect that output to a file if you want to pass it to `check`.
 
 ### Check and apply
 
-To use custom input paths:
+If a default file is missing, run the preceding command to create it or pass an existing file with `--input`.
 
 ```sh
 ./iplist_manager.py --config config.toml check --input another-ip-list.json
 ./iplist_manager.py --config config.toml apply --input another-deploy.json
 ```
 
-`check` only reads RouterOS and always writes its plan to `deploy.json` in the current directory. The plan includes the RouterOS URL, the source file path and checksum, and the proposed changes. Only static entries with the exact comment `iplist-manager` are managed.
+`check` only reads RouterOS and always writes its plan to `json/deploy.json` under the current directory. The plan includes the RouterOS URL, the source file path and checksum, and the proposed changes. Only static entries with the exact comment `iplist-manager` are managed.
 
 `apply` requires the RouterOS `write` policy. It checks the source file and the router before making changes. Run `check` again if the source file moved or its content changed, or if the managed entries no longer match the plan. A repeated apply with the same plan produces no changes once the router matches it.
 
 Before modifying the router, `apply` saves a snapshot under `logs/apply-snapshot-*.json`. It adds new CIDRs before removing obsolete managed entries and reads back the result. If an update fails, it attempts to restore the previous managed entries and reports whether recovery could be verified.
 
-Git ignores `ip-list.json`, `deploy.json`, and `logs/`.
+The tool creates `json/` as needed. Git ignores `json/` and `logs/`.
 
 ## RouterOS connection
 

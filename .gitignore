@@ -14,3 +14,4 @@ __pycache__/
 /logs/
 /ip-list.json
 /deploy.json
+/json/

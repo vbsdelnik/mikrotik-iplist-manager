@@ -228,6 +228,8 @@ class PrototypeTests(unittest.TestCase):
             code, out, error = self.invoke("check")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("Use --config FILE before check", error)
+        self.assertIn("./iplist_manager.py --config config.toml check", error)
+        self.assertIn("config.example.toml", error)
         get.assert_not_called()
 
     def test_check_and_apply_explain_missing_reports_before_network_access(self):
@@ -239,19 +241,20 @@ class PrototypeTests(unittest.TestCase):
             with patch.object(app, "IP_LIST_PATH", preview), patch.object(app, "https_get") as get:
                 for args, path, hint in (
                     (("check",), preview, "get ai youtube"),
-                    (("apply", "--input", str(wrong_path)), wrong_path, "check to create deploy.json"),
+                    (("apply", "--input", str(wrong_path)), wrong_path, "check to create json/deploy.json"),
                 ):
                     with self.subTest(command=args[0]):
                         code, out, error = self.invoke("--config", str(config), *args)
                         self.assertEqual((code, out), (1, ""))
                         self.assertIn(f"File not found: {path}", error)
                         self.assertIn(hint, error)
+                        self.assertIn(f"{args[0]} --input FILE", error)
             get.assert_not_called()
 
     def test_apply_uses_deploy_json_unless_input_is_set(self):
         with patch.object(app, "apply_report") as apply, patch.object(app, "read_config", return_value={}):
             self.assertEqual(self.invoke("--config", "config.toml", "apply"), (0, "", ""))
-            self.assertEqual(apply.call_args.args[2], Path("deploy.json"))
+            self.assertEqual(apply.call_args.args[2], Path("json/deploy.json"))
             self.assertEqual(
                 self.invoke("--config", "config.toml", "apply", "--input", "custom.json"), (0, "", "")
             )
@@ -273,7 +276,7 @@ class PrototypeTests(unittest.TestCase):
             code, out, error = self.invoke("--config", str(config), "apply", "--input", str(report))
             self.assertEqual((code, out), (1, ""))
             self.assertIn("is not a valid deployment-plan file", error)
-            self.assertIn("check to create deploy.json", error)
+            self.assertIn("check to create json/deploy.json", error)
 
     def test_apply_updates_managed_rows_and_is_safe_to_repeat(self):
         self.exercise_apply()

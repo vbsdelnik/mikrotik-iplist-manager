@@ -22,13 +22,17 @@ from urllib.parse import urlencode, urlsplit
 IPLIST_URL = "https://iplist.opencck.org/"
 LIST_NAME = "iplist-vpn"
 MANAGED_COMMENT = "iplist-manager"
-IP_LIST_PATH = Path("ip-list.json")
-DEPLOY_PLAN_PATH = Path("deploy.json")
+IP_LIST_PATH = Path("json/ip-list.json")
+DEPLOY_PLAN_PATH = Path("json/deploy.json")
 APPLY_LOG_DIR = Path("logs")
 IP_LIST_KIND = "ip-list"
 DEPLOY_PLAN_KIND = "deployment-plan"
-CREATE_IP_LIST = "Run ./iplist_manager.py get ai youtube to create ip-list.json."
-CREATE_PLAN = "Run ./iplist_manager.py --config config.toml check to create deploy.json."
+CREATE_IP_LIST = (
+    f"Run ./iplist_manager.py get ai youtube to create {IP_LIST_PATH}, "
+    "or use check --input FILE to select an existing IP list."
+)
+CREATE_PLAN = f"Run ./iplist_manager.py --config config.toml check to create {DEPLOY_PLAN_PATH}."
+SELECT_PLAN = f"{CREATE_PLAN[:-1]}, or use apply --input FILE to select an existing deployment plan."
 ROUTER_LIST_PATH = "/rest/ip/firewall/address-list"
 ROUTER_LIST_FIELDS = ".id,list,address,comment,disabled,dynamic"
 CATEGORY = re.compile(r"[a-zA-Z0-9_-]+")
@@ -362,7 +366,7 @@ def restore_managed_list(url, options, before, attempted_adds):
 
 
 def apply_report(settings, config_path, report_path):
-    report, _ = read_document(report_path, kind=DEPLOY_PLAN_KIND, next_step=CREATE_PLAN)
+    report, _ = read_document(report_path, kind=DEPLOY_PLAN_KIND, next_step=SELECT_PLAN)
     source = report.get("source")
     if (
         not isinstance(report.get("router_diff"), dict)
@@ -463,8 +467,8 @@ def print_ip_list_summary(plan):
 
 
 def check_report(settings, config_path, input_path):
-    input_path = input_path.absolute()
     plan, digest = read_document(input_path, kind=IP_LIST_KIND, next_step=CREATE_IP_LIST)
+    input_path = input_path.absolute()
     rows = read_router_list(settings, config_path, properties=ROUTER_LIST_FIELDS)
     plan["kind"] = DEPLOY_PLAN_KIND
     plan["source"] = {"path": str(input_path), "sha256": digest}
@@ -492,8 +496,8 @@ def main(argv=None):
             "Build an IPv4 destination list from IPList categories.\n\n"
             "Commands:\n"
             "  categories     Show available categories.\n"
-            "  get            Build ip-list.json from IPList or a saved MikroTik export.\n"
-            f"  check          Compare the IP list with {LIST_NAME} and save deploy.json.\n"
+            f"  get            Build {IP_LIST_PATH} from an IPList export.\n"
+            f"  check          Compare the IP list with {LIST_NAME} and save {DEPLOY_PLAN_PATH}.\n"
             f"  apply          Apply the deployment plan to {LIST_NAME}.\n"
             "  check-router   Test RouterOS read access."
         ),
@@ -530,7 +534,7 @@ def main(argv=None):
     get_parser = commands.add_parser(
         "get",
         description=(
-            "Build ip-list.json from IPList or a saved MikroTik export. "
+            f"Build {IP_LIST_PATH} from IPList or a saved MikroTik export. "
             "For a download, specify at least one category. With --input and no category "
             "arguments, all categories in the file are included."
         ),
@@ -541,7 +545,7 @@ def main(argv=None):
     )
     get_parser.add_argument(
         "--json", action="store_true",
-        help="Print JSON to stdout instead of writing ip-list.json.",
+        help=f"Print JSON to stdout instead of writing {IP_LIST_PATH}.",
     )
     get_parser.add_argument(
         "categories", nargs="*", metavar="CATEGORY", help="IPv4 category names to include."
@@ -555,11 +559,11 @@ def main(argv=None):
         ),
     )
     check_parser = commands.add_parser(
-        "check", description="Compare the IP list with MikroTik and save deploy.json."
+        "check", description=f"Compare the IP list with MikroTik and save {DEPLOY_PLAN_PATH}."
     )
     check_parser.add_argument(
         "--input", type=Path, metavar="FILE", default=IP_LIST_PATH,
-        help="Path to the IP list (default: ip-list.json).",
+        help=f"Path to the IP list (default: {IP_LIST_PATH}).",
     )
     apply_parser = commands.add_parser(
         "apply",
@@ -568,7 +572,7 @@ def main(argv=None):
     )
     apply_parser.add_argument(
         "--input", type=Path, metavar="FILE", default=DEPLOY_PLAN_PATH,
-        help="Path to the deployment plan (default: deploy.json).",
+        help=f"Path to the deployment plan (default: {DEPLOY_PLAN_PATH}).",
     )
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -577,8 +581,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
-        if args.command in ("check", "apply") and args.config is None:
-            raise ManagerError(f"Use --config FILE before {args.command} to specify RouterOS")
+        if args.command in ("check", "apply", "check-router") and args.config is None:
+            raise ManagerError(
+                f"Use --config FILE before {args.command} to specify RouterOS. "
+                f"Example: {program} --config config.toml {args.command}. "
+                "Use config.example.toml as the template for config.toml."
+            )
         config = read_config(args.config)
         if args.command == "check":
             check_report(config.get("routeros", {}), args.config, args.input)
