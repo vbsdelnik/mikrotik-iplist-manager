@@ -26,12 +26,50 @@ add list="youtube_cidr4" address="192.0.2.128/25" comment="Video example";
 
 
 class PrototypeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.run_logs = Path(directory.name) / "runs"
+        log_dir = patch.object(app, "RUN_LOG_DIR", self.run_logs)
+        log_dir.start()
+        self.addCleanup(log_dir.stop)
+
     def invoke(self, *args):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = app.main(args)
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_get_json_preserves_stdout_and_creates_a_run_log(self):
+        with patch.object(app, "fetch_iplist", return_value=EXPORT):
+            code, out, error = self.invoke("get", "--json", "ai", "youtube")
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
+        log, = self.run_logs.glob("*_get_*.log")
+        text = log.read_text(encoding="utf-8")
+        self.assertIn("Command: get", text)
+        self.assertIn("Downloading IPv4 export from IPList", text)
+        self.assertIn("Aggregating and verifying IPv4 coverage", text)
+        self.assertIn("output CIDRs=1", text)
+        self.assertIn("Finished with exit code 0", text)
+
+    def test_run_log_displays_progress_on_a_terminal_and_redacts_errors(self):
+        stderr = io.StringIO()
+        stderr.isatty = lambda: True
+        with redirect_stderr(stderr), app.RunLog("apply", self.run_logs) as run:
+            run.password = "never-include-this-password"
+            run.stage("Adding entries", total=2)
+            run.progress(2)
+            run.fail("Request error: never-include-this-password")
+        self.assertIn("[####################] Adding entries: 2/2 (100%)", stderr.getvalue())
+        self.assertIn("Run log:", stderr.getvalue())
+        log, = self.run_logs.glob("*_apply_*.log")
+        text = log.read_text(encoding="utf-8")
+        self.assertIn("Stopped: Adding entries (2/2)", text)
+        self.assertIn("ERROR Request error: [redacted]", text)
+        self.assertNotIn("never-include-this-password", text)
+        self.assertIn("Finished with exit code 1", text)
 
     def test_no_arguments_prints_help_and_exits_successfully(self):
         code, out, error = self.invoke()
@@ -359,6 +397,11 @@ class PrototypeTests(unittest.TestCase):
             if fail:
                 self.assertEqual(code, 1)
                 self.assertIn("Restored managed entries", error)
+                log, = self.run_logs.glob("*_remove_*.log")
+                log_text = log.read_text(encoding="utf-8")
+                self.assertIn("DELETE *2 (192.0.2.0/24) failed", log_text)
+                self.assertIn("Rollback verified", log_text)
+                self.assertIn("Finished with exit code 1", log_text)
                 self.assertEqual(puts, ["192.0.2.1/32"])
                 self.assertEqual(
                     sorted(app.row_state(row) for row in rows if app.is_managed(row)),

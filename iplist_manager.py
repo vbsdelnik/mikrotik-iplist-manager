@@ -20,12 +20,15 @@ from tempfile import NamedTemporaryFile
 import tomllib
 from urllib.parse import urlencode, urlsplit
 
+from run_log import RunLog
+
 IPLIST_URL = "https://iplist.opencck.org/"
 LIST_NAME = "iplist-vpn"
 MANAGED_COMMENT = "iplist-manager"
 IP_LIST_PATH = Path("json/ip-list.json")
 DEPLOY_PLAN_PATH = Path("json/deploy.json")
 APPLY_LOG_DIR = Path("logs")
+RUN_LOG_DIR = Path("logs/runs")
 IP_LIST_KIND = "ip-list"
 DEPLOY_PLAN_KIND = "deployment-plan"
 CREATE_IP_LIST = (
@@ -381,7 +384,9 @@ def router_write_lock():
         yield
 
 
-def update_router_list(url, options, before, *, add, remove, operation):
+def update_router_list(url, options, before, *, add, remove, operation, run=None):
+    run = run or RunLog()
+    run.stage("Saving snapshot")
     target = url.geturl().rstrip("/")
     with NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=APPLY_LOG_DIR, prefix=f"{operation}-snapshot-",
@@ -390,22 +395,35 @@ def update_router_list(url, options, before, *, add, remove, operation):
         snapshot = file.name
         json.dump({"router_url": target, "address_list": LIST_NAME, "entries": before}, file, indent=2)
         file.write("\n")
+    run.note(f"Snapshot: {snapshot}")
     attempted_adds = set()
+    request = None
     try:
         with closing(http.client.HTTPSConnection(
             url.hostname, url.port, timeout=options["timeout"], context=options["context"]
         )) as connection:
             request_options = {**options, "connection": connection}
-            for cidr in add:
-                attempted_adds.add(cidr)
-                add_router_entry(url, request_options, cidr)
+            if add:
+                run.stage("Adding entries", total=len(add))
+                for index, cidr in enumerate(add, 1):
+                    request = f"PUT {cidr}"
+                    attempted_adds.add(cidr)
+                    add_router_entry(url, request_options, cidr)
+                    run.progress(index)
+            request = None
             if remove:
+                run.stage("Checking rows to remove")
                 current = fetch_router_list(url, request_options, ROUTER_LIST_FIELDS)
                 by_id = {row[".id"]: row for row in current if ".id" in row}
                 if any(by_id.get(row[".id"]) != row for row in remove):
                     raise ManagerError("A planned removal changed before deletion")
-                for row in remove:
+                run.stage("Removing entries", total=len(remove))
+                for index, row in enumerate(remove, 1):
+                    request = f"DELETE {row['.id']} ({row['address']})"
                     remove_router_entry(url, request_options, row)
+                    run.progress(index)
+            request = None
+            run.stage("Verifying address list")
             after = fetch_router_list(url, request_options, ROUTER_LIST_FIELDS)
             compare_router_list([], after)
             removed_ids = {row[".id"] for row in remove}
@@ -417,6 +435,10 @@ def update_router_list(url, options, before, *, add, remove, operation):
                 raise ManagerError("RouterOS verification did not match the requested changes")
     except (ManagerError, OSError, UnicodeError, KeyboardInterrupt) as error:
         reason = str(error) or "Interrupted"
+        run.finish_phase(failed=True)
+        if request is not None:
+            run.note(f"{request} failed: {reason}", level="ERROR")
+        run.stage("Restoring managed entries")
         try:
             restore_managed_list(url, options, before, attempted_adds)
         except (ManagerError, OSError, UnicodeError) as recovery_error:
@@ -424,12 +446,19 @@ def update_router_list(url, options, before, *, add, remove, operation):
                 f"{operation.capitalize()} failed: {reason}. Rollback could not be verified: {recovery_error}. "
                 f"Snapshot: {snapshot}"
             ) from error
+        run.finish_phase()
+        run.note("Rollback verified")
         raise ManagerError(f"{operation.capitalize()} failed: {reason}. Restored managed entries. Snapshot: {snapshot}") from error
 
+    run.finish_phase()
+    run.note(f"Verified changes: added={len(add)} removed={len(remove)} total={len(after)}")
     return snapshot, len(after)
 
 
-def apply_report(settings, config_path, report_path):
+def apply_report(settings, config_path, report_path, *, run=None):
+    run = run or RunLog()
+    run.stage("Reading deployment plan")
+    run.note(f"Deployment plan: {report_path}")
     report, _ = read_document(report_path, kind=DEPLOY_PLAN_KIND, next_step=SELECT_PLAN)
     source = report.get("source")
     if (
@@ -444,6 +473,7 @@ def apply_report(settings, config_path, report_path):
         raise ManagerError(f"Deployment plan {report_path} is incomplete. {CREATE_PLAN}")
     url, options = router_connection(settings, config_path)
     target = url.geturl().rstrip("/")
+    run.note(f"RouterOS: {target}")
     if report["router_url"] != target:
         raise ManagerError(
             f"Report {report_path} targets a different router. "
@@ -452,12 +482,15 @@ def apply_report(settings, config_path, report_path):
     cidrs = report["cidrs"]
     with router_write_lock():
         source_path = Path(source["path"])
+        run.note(f"Source IP list: {source_path}")
         ip_list, digest = read_document(source_path, kind=IP_LIST_KIND, next_step=CREATE_PLAN)
         if digest != source["sha256"] or ip_list["cidrs"] != cidrs:
             raise ManagerError(f"Input list {source_path} changed since check. {CREATE_PLAN}")
+        run.stage("Reading MikroTik address list")
         before = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
         diff = compare_router_list(cidrs, before)
         if not (diff["add"] or diff["remove"]):
+            run.note(f"No changes. total={len(before)} managed={len(cidrs)}")
             print(
                 f"{LIST_NAME} is up to date. No changes. "
                 f"Total: {len(before):,} entries ({len(cidrs):,} managed)."
@@ -466,7 +499,7 @@ def apply_report(settings, config_path, report_path):
         if any(diff[key] != report["router_diff"].get(key) for key in ("add", "remove", "keep")):
             raise ManagerError("RouterOS entries changed since check. Run check again.")
         snapshot, total = update_router_list(
-            url, options, before, add=diff["add"], remove=diff["remove"], operation="apply"
+            url, options, before, add=diff["add"], remove=diff["remove"], operation="apply", run=run
         )
 
         print(
@@ -476,14 +509,18 @@ def apply_report(settings, config_path, report_path):
         print(f"Snapshot: {snapshot}")
 
 
-def remove_entries(settings, config_path, addresses, *, remove_all, dry_run):
+def remove_entries(settings, config_path, addresses, *, remove_all, dry_run, run=None):
+    run = run or RunLog()
     try:
         requested = {IPv4Network(address) for address in addresses}
     except ValueError as error:
         raise ManagerError(f"Specify a valid IPv4 address or exact CIDR: {error}") from error
 
     url, options = router_connection(settings, config_path)
+    run.note(f"RouterOS: {url.geturl().rstrip('/')}")
+    run.note(f"Remove selection: {'all managed entries' if remove_all else len(requested)}; dry_run={dry_run}")
     with nullcontext() if dry_run else router_write_lock():
+        run.stage("Reading MikroTik address list")
         before = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
         managed = compare_router_list([], before)["remove"]
         selected = [
@@ -492,17 +529,23 @@ def remove_entries(settings, config_path, addresses, *, remove_all, dry_run):
         ]
         missing = requested - {IPv4Network(row["address"]) for row in selected}
         if missing:
-            print("No exact managed entry for: " + ", ".join(map(str, sorted(missing))))
+            message = "No exact managed entry for: " + ", ".join(map(str, sorted(missing)))
+            run.note(message)
+            print(message)
         if dry_run:
-            print(f"Dry run: {len(selected):,} managed entries would be removed from {LIST_NAME}.")
+            message = f"Dry run: {len(selected):,} managed entries would be removed from {LIST_NAME}."
+            run.note(message)
+            print(message)
         elif selected:
             snapshot, _ = update_router_list(
-                url, options, before, add=[], remove=selected, operation="remove"
+                url, options, before, add=[], remove=selected, operation="remove", run=run
             )
             print(f"Removed {len(selected):,} managed entries from {LIST_NAME}.")
             print(f"Snapshot: {snapshot}")
         else:
-            print(f"No matching managed entries in {LIST_NAME}. No changes.")
+            message = f"No matching managed entries in {LIST_NAME}. No changes."
+            run.note(message)
+            print(message)
 
 
 def save_report(report, path):
@@ -529,22 +572,33 @@ def print_ip_list_summary(plan):
     print(f"IP list: {IP_LIST_PATH}")
 
 
-def check_report(settings, config_path, input_path):
+def check_report(settings, config_path, input_path, *, run=None):
+    run = run or RunLog()
+    run.stage("Reading IP list")
+    run.note(f"Input file: {input_path}")
     plan, digest = read_document(input_path, kind=IP_LIST_KIND, next_step=CREATE_IP_LIST)
     input_path = input_path.absolute()
+    run.stage("Reading MikroTik address list")
+    router_url = https_url(settings.get("url"), "routeros.url").geturl().rstrip("/")
+    run.note(f"RouterOS: {router_url}")
     rows = read_router_list(settings, config_path, properties=ROUTER_LIST_FIELDS)
+    run.stage("Comparing address lists")
     plan["kind"] = DEPLOY_PLAN_KIND
     plan["source"] = {"path": str(input_path), "sha256": digest}
-    plan["router_url"] = https_url(settings["url"], "routeros.url").geturl().rstrip("/")
+    plan["router_url"] = router_url
     diff = compare_router_list(plan["cidrs"], rows)
     plan["router_diff"] = diff
+    run.stage("Saving deployment plan")
     save_report(plan, DEPLOY_PLAN_PATH)
-    print(f"Address list: {LIST_NAME}")
-    print(f"RouterOS: {plan['router_url']}")
-    print(
+    message = (
         f"RouterOS plan: {len(diff['add']):,} to add, {len(diff['remove']):,} to remove, "
         f"{len(diff['keep']):,} to keep, {len(diff['unmanaged']):,} unmanaged"
     )
+    run.note(message)
+    run.note(f"Deployment plan: {DEPLOY_PLAN_PATH}")
+    print(f"Address list: {LIST_NAME}")
+    print(f"RouterOS: {plan['router_url']}")
+    print(message)
     print(f"Deployment plan: {DEPLOY_PLAN_PATH}")
 
 
@@ -667,6 +721,11 @@ def main(argv=None):
             remove_parser.print_help()
             return 0
 
+    with RunLog(args.command, RUN_LOG_DIR) as run:
+        return run_command(args, program, run)
+
+
+def run_command(args, program, run):
     try:
         if args.command in ("check", "apply", "remove", "test-conn") and args.config is None:
             raise ManagerError(
@@ -674,31 +733,47 @@ def main(argv=None):
                 f"Example: {program} --config config.toml {args.command}. "
                 "Use config.example.toml as the template for config.toml."
             )
+        if args.config is not None:
+            run.stage("Reading configuration")
+            run.note(f"Configuration file: {args.config}")
         config = read_config(args.config)
+        router_settings = config.get("routeros", {})
+        password = router_settings.get("password")
+        if isinstance(password, str):
+            run.password = password
         if args.command == "check":
-            check_report(config.get("routeros", {}), args.config, args.input)
+            check_report(router_settings, args.config, args.input, run=run)
             return 0
         if args.command == "apply":
-            apply_report(config.get("routeros", {}), args.config, args.input)
+            apply_report(router_settings, args.config, args.input, run=run)
             return 0
         if args.command == "remove":
             remove_entries(
-                config.get("routeros", {}), args.config, args.addresses,
-                remove_all=args.all, dry_run=args.dry_run,
+                router_settings, args.config, args.addresses,
+                remove_all=args.all, dry_run=args.dry_run, run=run,
             )
             return 0
         if args.command == "test-conn":
-            count = check_router(config.get("routeros", {}), args.config)
-            print(f"RouterOS REST read succeeded. {LIST_NAME}: {count} entries.")
+            run.stage("Testing RouterOS connection")
+            router_url = https_url(router_settings.get("url"), "routeros.url")
+            run.note(f"RouterOS: {router_url.hostname}:{router_url.port or 443}")
+            count = check_router(router_settings, args.config)
+            message = f"RouterOS REST read succeeded. {LIST_NAME}: {count} entries."
+            run.note(message)
+            print(message)
             return 0
 
         iplist = config.get("iplist", {})
         if args.command == "sets":
             if args.file is not None:
+                run.stage("Reading saved MikroTik export")
+                run.note(f"Input file: {args.file}")
                 names = sorted(parse_export(args.file.read_text(encoding="utf-8-sig")))
             else:
                 options = [("format", "custom"), ("data", "cidr4"), ("template", "{group}")]
+                run.stage("Fetching IPList catalog")
                 names = parse_catalog(fetch_iplist(iplist, options))
+            run.note(f"Resource sets: {len(names)}")
             print("\n".join(names))
             return 0
 
@@ -708,6 +783,8 @@ def main(argv=None):
         if any(not CATEGORY.fullmatch(name) for name in categories):
             raise ManagerError("Category names may contain letters, digits, hyphens, and underscores")
         if args.input is not None:
+            run.stage("Reading saved MikroTik export")
+            run.note(f"Input file: {args.input}")
             try:
                 networks = parse_export(args.input.read_text(encoding="utf-8-sig"))
             except (ManagerError, OSError, UnicodeError) as error:
@@ -721,21 +798,37 @@ def main(argv=None):
                 )
             options = [("format", "mikrotik"), ("data", "cidr4")]
             options.extend(("group", name) for name in sorted(categories))
+            run.stage("Downloading IPv4 export from IPList")
+            run.note("Selected resource sets: " + ("all" if args.all else ", ".join(sorted(categories))))
             networks = parse_export(fetch_iplist(iplist, options))
             if args.all:
                 categories = set(networks)
             elif networks.keys() - categories:
                 raise ManagerError("IPList returned categories outside the requested set")
+        run.stage("Aggregating and verifying IPv4 coverage")
         plan = build_ip_list(networks, categories)
+        run.note(
+            f"Resource sets={len(categories)}, input CIDRs={plan['input_entries']}, "
+            f"output CIDRs={plan['output_entries']}, IPv4 addresses={plan['covered_ipv4_addresses']}"
+        )
         if args.json:
+            run.note("Output: JSON on stdout")
             print(json.dumps(plan, indent=2))
         else:
+            run.stage("Saving IP list")
             save_report(plan, IP_LIST_PATH)
+            run.note(f"IP list: {IP_LIST_PATH}")
             print_ip_list_summary(plan)
         return 0
     except (ManagerError, OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
+        detail = "Invalid TOML configuration" if isinstance(error, tomllib.TOMLDecodeError) else str(error)
+        run.fail(detail)
         print(f"Error: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        run.fail("Interrupted", status=130)
+        print("Interrupted.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

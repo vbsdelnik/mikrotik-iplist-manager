@@ -103,6 +103,12 @@ Set the connection values in `config.toml`, then run the check.
 | `routeros.timeout_seconds` | Network timeout in seconds. Defaults to 10. |
 | `iplist.url` | Optional alternate HTTPS IPList endpoint. Defaults to the public IPList service. |
 
+## Progress and logs
+
+In an interactive terminal, the tool shows the current phase on stderr. During `apply` and `remove`, the progress bar shows completed entries, the total, and elapsed time. Standard output retains summaries and JSON output from `get --json`.
+
+Each command run creates its own log under `logs/runs/`. It records the input path, RouterOS target when applicable, stage timings, write checkpoints, counts, snapshot path, and the final exit code. On a write error, the log includes the affected CIDR or entry ID and the rollback result. It omits passwords, authentication headers, and configuration contents. The log path is printed on stderr in interactive sessions and on errors.
+
 ## Tests
 
 ```sh
