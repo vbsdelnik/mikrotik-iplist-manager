@@ -426,7 +426,7 @@ def update_router_list(url, options, before, *, add, remove, operation):
             ) from error
         raise ManagerError(f"{operation.capitalize()} failed: {reason}. Restored managed entries. Snapshot: {snapshot}") from error
 
-    return snapshot
+    return snapshot, len(after)
 
 
 def apply_report(settings, config_path, report_path):
@@ -458,15 +458,21 @@ def apply_report(settings, config_path, report_path):
         before = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
         diff = compare_router_list(cidrs, before)
         if not (diff["add"] or diff["remove"]):
-            print(f"{LIST_NAME} is up to date. No changes.")
+            print(
+                f"{LIST_NAME} is up to date. No changes. "
+                f"Total: {len(before):,} entries ({len(cidrs):,} managed)."
+            )
             return
         if any(diff[key] != report["router_diff"].get(key) for key in ("add", "remove", "keep")):
             raise ManagerError("RouterOS entries changed since check. Run check again.")
-        snapshot = update_router_list(
+        snapshot, total = update_router_list(
             url, options, before, add=diff["add"], remove=diff["remove"], operation="apply"
         )
 
-        print(f"Applied {LIST_NAME}: {len(diff['add']):,} added, {len(diff['remove']):,} removed.")
+        print(
+            f"Applied {LIST_NAME}: {len(diff['add']):,} added, {len(diff['remove']):,} removed. "
+            f"Total: {total:,} entries ({len(cidrs):,} managed)."
+        )
         print(f"Snapshot: {snapshot}")
 
 
@@ -490,7 +496,7 @@ def remove_entries(settings, config_path, addresses, *, remove_all, dry_run):
         if dry_run:
             print(f"Dry run: {len(selected):,} managed entries would be removed from {LIST_NAME}.")
         elif selected:
-            snapshot = update_router_list(
+            snapshot, _ = update_router_list(
                 url, options, before, add=[], remove=selected, operation="remove"
             )
             print(f"Removed {len(selected):,} managed entries from {LIST_NAME}.")

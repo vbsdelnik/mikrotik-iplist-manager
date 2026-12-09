@@ -456,7 +456,7 @@ class PrototypeTests(unittest.TestCase):
                 patch.object(app, "APPLY_LOG_DIR", root / "logs"),
                 patch.object(app, "fetch_router_list", side_effect=lambda *args: list(rows)) as read,
                 patch.object(app, "https_request", side_effect=write),
-                redirect_stdout(io.StringIO()),
+                redirect_stdout(io.StringIO()) as output,
             ):
                 if source_changed:
                     with self.assertRaisesRegex(app.ManagerError, "changed since check"):
@@ -469,6 +469,8 @@ class PrototypeTests(unittest.TestCase):
                 else:
                     app.apply_report(settings, root / "config.toml", report)
                     app.apply_report(settings, root / "config.toml", report)
+                    self.assertIn("1 added, 1 removed. Total: 2 entries (1 managed).", output.getvalue())
+                    self.assertIn("No changes. Total: 2 entries (1 managed).", output.getvalue())
             snapshots = list((root / "logs").glob("apply-snapshot-*.json"))
             if stale or source_changed:
                 self.assertEqual((operations, snapshots), ([], []))

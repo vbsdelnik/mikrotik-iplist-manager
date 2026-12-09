@@ -49,7 +49,7 @@ If a default file is missing, run the preceding command to create it or pass an 
 
 `apply` requires the RouterOS `write` policy. It checks the source file and the router before making changes. Run `check` again if the source file moved or its content changed, or if the managed entries no longer match the plan. A repeated apply with the same plan produces no changes once the router matches it.
 
-Before modifying the router, `apply` saves a snapshot under `logs/apply-snapshot-*.json`. It adds new CIDRs before removing obsolete managed entries and reads back the result. If an update fails, it attempts to restore the previous managed entries and reports whether recovery could be verified.
+Before modifying the router, `apply` saves a snapshot under `logs/apply-snapshot-*.json`. It adds new CIDRs before removing obsolete managed entries, reads back the result, and prints the total and managed entry counts. If an update fails, it attempts to restore the previous managed entries and reports whether recovery could be verified.
 
 The tool creates `json/` as needed. Git ignores `json/` and `logs/`.
 
