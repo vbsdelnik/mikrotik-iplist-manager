@@ -7,6 +7,7 @@ A command-line tool for Linux that builds an IPv4 destination address list from 
 The tool runs on demand with Python 3.11 or later and uses the standard library.
 
 ```sh
+./iplist_manager.py sets
 ./iplist_manager.py get ai youtube
 ./iplist_manager.py --config config.toml check
 ./iplist_manager.py --config config.toml apply
@@ -14,12 +15,12 @@ The tool runs on demand with Python 3.11 or later and uses the standard library.
 
 | Command | Description |
 | --- | --- |
-| `categories [--file FILE]` | List categories from IPList or a saved MikroTik export. |
+| `sets [--file FILE]` | List IPList resource sets from IPList or a saved MikroTik export. |
 | `get [--input FILE] [--json] [CATEGORY ...]` | Build `json/ip-list.json` from IPList or a saved MikroTik export. |
 | `--config FILE check [--input FILE]` | Read `json/ip-list.json`, compare it with MikroTik, and write `json/deploy.json`. |
 | `--config FILE apply [--input FILE]` | Read `json/deploy.json`, apply the checked changes, and verify the resulting list. |
 | `--config FILE remove (--all or IP/CIDR ...) [--dry-run]` | Remove selected managed entries from MikroTik. |
-| `--config FILE check-router` | Test RouterOS read access and show the address-list entry count. |
+| `--config FILE test-conn` | Test RouterOS read access and show the address-list entry count. |
 
 Run `./iplist_manager.py` for examples or `./iplist_manager.py COMMAND --help` for command options. Put `--config FILE` before the command.
 
@@ -83,14 +84,14 @@ If the router uses a private CA, save its public PEM-encoded CA certificate as `
 Set the connection values in `config.toml`, then run the check.
 
 ```sh
-./iplist_manager.py --config config.toml check-router
+./iplist_manager.py --config config.toml test-conn
 ```
 
 | Setting | Value |
 | --- | --- |
 | `routeros.url` | HTTPS URL with the router's DNS name or IP and optional port, such as `https://router.example.net:8443`. Use a name or IP listed in the certificate. |
 | `routeros.username` | Dedicated RouterOS account. |
-| `routeros.password` | Password for the RouterOS account. Required for `check-router`. |
+| `routeros.password` | Password for the RouterOS account. Required for commands that connect to MikroTik. |
 | `routeros.ca_file` | Optional PEM-encoded CA certificate, such as `certs/router-ca.crt`. Relative paths are resolved from the directory containing the TOML file. The system trust store is used when this is omitted. |
 | `routeros.timeout_seconds` | Network timeout in seconds. Defaults to 10. |
 | `iplist.url` | Optional alternate HTTPS IPList endpoint. Defaults to the public IPList service. |

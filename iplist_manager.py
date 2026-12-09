@@ -558,21 +558,21 @@ def main(argv=None):
         description=(
             "Build an IPv4 destination list from IPList categories.\n\n"
             "Commands:\n"
-            "  categories     Show available categories.\n"
+            "  sets           List available IPList resource sets.\n"
             f"  get            Build {IP_LIST_PATH} from an IPList export.\n"
             f"  check          Compare the IP list with {LIST_NAME} and save {DEPLOY_PLAN_PATH}.\n"
             f"  apply          Apply the deployment plan to {LIST_NAME}.\n"
             f"  remove         Delete selected managed entries from {LIST_NAME}.\n"
-            "  check-router   Test RouterOS read access."
+            "  test-conn      Test RouterOS connectivity and read access."
         ),
         epilog=(
             "Examples:\n"
-            f"  {program} categories\n"
+            f"  {program} sets\n"
             f"  {program} get ai youtube\n"
             f"  {program} --config config.toml check\n"
             f"  {program} --config config.toml apply\n"
             f"  {program} --config config.toml remove --all --dry-run\n"
-            f"  {program} --config config.toml check-router\n\n"
+            f"  {program} --config config.toml test-conn\n\n"
             "Offline input from a saved IPList export in MikroTik format:\n"
             f"  {program} get --input ip-list-compress.txt\n\n"
             f"Run {program} COMMAND --help for command-specific options."
@@ -589,12 +589,12 @@ def main(argv=None):
     commands = parser.add_subparsers(
         dest="command", required=True, prog=program, help=argparse.SUPPRESS
     )
-    categories_parser = commands.add_parser(
-        "categories",
-        description="Show IPv4 categories available from IPList or a saved MikroTik export.",
+    sets_parser = commands.add_parser(
+        "sets",
+        description="List IPList resource sets with IPv4 entries from IPList or a saved MikroTik export.",
     )
-    categories_parser.add_argument(
-        "--file", type=Path, metavar="FILE", help="List categories in a saved MikroTik export."
+    sets_parser.add_argument(
+        "--file", type=Path, metavar="FILE", help="List resource sets in a saved MikroTik export."
     )
     get_parser = commands.add_parser(
         "get",
@@ -616,11 +616,11 @@ def main(argv=None):
         "categories", nargs="*", metavar="CATEGORY", help="IPv4 category names to include."
     )
     commands.add_parser(
-        "check-router",
-        usage=f"{program} --config FILE check-router [--help]",
+        "test-conn",
+        usage=f"{program} --config FILE test-conn [--help]",
         description=(
             f"Read {LIST_NAME} over HTTPS and report its entry count. "
-            "Use --config FILE before check-router to specify the RouterOS settings."
+            "Use --config FILE before test-conn to specify the RouterOS settings."
         ),
     )
     check_parser = commands.add_parser(
@@ -663,7 +663,7 @@ def main(argv=None):
             return 0
 
     try:
-        if args.command in ("check", "apply", "remove", "check-router") and args.config is None:
+        if args.command in ("check", "apply", "remove", "test-conn") and args.config is None:
             raise ManagerError(
                 f"Use --config FILE before {args.command} to specify RouterOS. "
                 f"Example: {program} --config config.toml {args.command}. "
@@ -682,13 +682,13 @@ def main(argv=None):
                 remove_all=args.all, dry_run=args.dry_run,
             )
             return 0
-        if args.command == "check-router":
+        if args.command == "test-conn":
             count = check_router(config.get("routeros", {}), args.config)
             print(f"RouterOS REST read succeeded. {LIST_NAME}: {count} entries.")
             return 0
 
         iplist = config.get("iplist", {})
-        if args.command == "categories":
+        if args.command == "sets":
             if args.file is not None:
                 names = sorted(parse_export(args.file.read_text(encoding="utf-8-sig")))
             else:

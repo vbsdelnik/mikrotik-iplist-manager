@@ -66,7 +66,7 @@ class PrototypeTests(unittest.TestCase):
 
     def test_catalog_lists_groups_with_ipv4_entries(self):
         with patch.object(app, "fetch_iplist", return_value="youtube\nai\nai\n") as fetch:
-            self.assertEqual(self.invoke("categories"), (0, "ai\nyoutube\n", ""))
+            self.assertEqual(self.invoke("sets"), (0, "ai\nyoutube\n", ""))
         options = dict(fetch.call_args.args[1])
         self.assertEqual(options, {"format": "custom", "data": "cidr4", "template": "{group}"})
 
@@ -74,7 +74,7 @@ class PrototypeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(app, "https_get") as fetch:
             path = Path(temp) / "export.rsc"
             path.write_text(EXPORT, encoding="utf-8-sig")
-            self.assertEqual(self.invoke("categories", "--file", str(path)), (0, "ai\nyoutube\n", ""))
+            self.assertEqual(self.invoke("sets", "--file", str(path)), (0, "ai\nyoutube\n", ""))
             code, out, error = self.invoke("get", "--json", "--input", str(path))
             self.assertEqual((code, error), (0, ""))
             self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
@@ -123,7 +123,7 @@ class PrototypeTests(unittest.TestCase):
                 response = connection.getresponse.return_value
                 response.status = 200
                 response.read.return_value = b'[{"list":"iplist-vpn","address":"192.0.2.0/24"}]'
-                code, out, error = self.invoke("--config", str(path), "check-router")
+                code, out, error = self.invoke("--config", str(path), "test-conn")
             self.assertEqual(code, 0)
             self.assertIn("iplist-vpn: 1 entries", out)
             self.assertEqual(error, "")
