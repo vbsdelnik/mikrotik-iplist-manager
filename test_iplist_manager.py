@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
@@ -38,20 +39,20 @@ class PrototypeTests(unittest.TestCase):
         self.assertIn("Commands:", out)
         self.assertIn("Examples:", out)
 
-    def test_preview_collapses_duplicates_nested_and_adjacent_networks(self):
-        plan = app.preview(app.parse_export(EXPORT), {"youtube", "ai"})
+    def test_get_collapses_duplicates_nested_and_adjacent_networks(self):
+        plan = app.build_ip_list(app.parse_export(EXPORT), {"youtube", "ai"})
         self.assertEqual(plan["address_list"], "iplist-vpn")
         self.assertEqual(plan["categories"], {"ai": 2, "youtube": 1})
         self.assertEqual(plan["input_entries"], 3)
         self.assertEqual(plan["cidrs"], ["192.0.2.0/24"])
         self.assertEqual(plan["covered_ipv4_addresses"], 256)
 
-    def test_preview_does_not_fill_gaps(self):
+    def test_get_does_not_fill_gaps(self):
         export = (
             "add list=ai_cidr4 address=192.0.2.0/26\n"
             "add list=ai_cidr4 address=192.0.2.128/26"
         )
-        plan = app.preview(app.parse_export(export), {"ai"})
+        plan = app.build_ip_list(app.parse_export(export), {"ai"})
         self.assertEqual(plan["cidrs"], ["192.0.2.0/26", "192.0.2.128/26"])
         self.assertEqual(plan["covered_ipv4_addresses"], 128)
 
@@ -74,17 +75,17 @@ class PrototypeTests(unittest.TestCase):
             path = Path(temp) / "export.rsc"
             path.write_text(EXPORT, encoding="utf-8-sig")
             self.assertEqual(self.invoke("categories", "--file", str(path)), (0, "ai\nyoutube\n", ""))
-            code, out, error = self.invoke("preview", "--json", "--file", str(path))
+            code, out, error = self.invoke("get", "--json", "--input", str(path))
             self.assertEqual((code, error), (0, ""))
             self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
-            code, out, error = self.invoke("preview", "--file", str(path), "missing")
+            code, out, error = self.invoke("get", "--input", str(path), "missing")
             self.assertEqual((code, out), (1, ""))
             self.assertIn("No IPv4 entries for: missing", error)
             fetch.assert_not_called()
 
-    def test_online_preview_queries_only_selected_groups(self):
+    def test_online_get_queries_only_selected_groups(self):
         with patch.object(app, "https_get", return_value=EXPORT) as fetch:
-            code, out, error = self.invoke("preview", "--json", "youtube", "ai", "ai")
+            code, out, error = self.invoke("get", "--json", "youtube", "ai", "ai")
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(json.loads(out)["cidrs"], ["192.0.2.0/24"])
         target = urlsplit(fetch.call_args.args[1])
@@ -93,9 +94,16 @@ class PrototypeTests(unittest.TestCase):
             {"format": ["mikrotik"], "data": ["cidr4"], "group": ["ai", "youtube"]},
         )
 
-    def test_online_preview_rejects_an_unrequested_group(self):
+    def test_get_requires_categories_for_download_before_using_network(self):
+        with patch.object(app, "https_get") as get:
+            code, out, error = self.invoke("get")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("Specify at least one category to download", error)
+        get.assert_not_called()
+
+    def test_online_get_rejects_an_unrequested_group(self):
         with patch.object(app, "fetch_iplist", return_value=EXPORT):
-            code, out, error = self.invoke("preview", "ai")
+            code, out, error = self.invoke("get", "ai")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("outside the requested set", error)
 
@@ -135,7 +143,7 @@ class PrototypeTests(unittest.TestCase):
             self.assertEqual(credentials, b"reader:fake-secret")
             connection.close.assert_called_once()
 
-    def test_preview_compares_managed_entries_and_preserves_unmanaged_rows(self):
+    def test_get_compares_managed_entries_and_preserves_unmanaged_rows(self):
         def row(row_id, address, **fields):
             return {".id": row_id, "list": "iplist-vpn", "address": address, **fields}
 
@@ -153,7 +161,7 @@ class PrototypeTests(unittest.TestCase):
         self.assertEqual(result["keep"], [keep])
         self.assertEqual(result["unmanaged"], [manual, dynamic])
 
-    def test_check_reads_the_default_preview_and_saves_a_separate_router_diff(self):
+    def test_check_reads_the_default_ip_list_and_saves_a_separate_router_diff(self):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config.toml"
             config.write_text(
@@ -161,30 +169,34 @@ class PrototypeTests(unittest.TestCase):
                 'username = "reader"\npassword = "fake-secret"\n',
                 encoding="utf-8",
             )
-            preview_path = Path(temp) / "logs" / "preview.json"
-            check_path = preview_path.with_name("check.json")
+            ip_list_path = Path(temp) / "ip-list.json"
+            check_path = ip_list_path.with_name("deploy.json")
             managed = [{".id": "*1", "list": "iplist-vpn", "address": "192.0.2.0/24",
                         "comment": "iplist-manager"}]
             with (
-                patch.object(app, "PREVIEW_REPORT", preview_path),
-                patch.object(app, "CHECK_REPORT", check_path),
+                patch.object(app, "IP_LIST_PATH", ip_list_path),
+                patch.object(app, "DEPLOY_PLAN_PATH", check_path),
                 patch.object(app, "fetch_iplist", return_value=EXPORT),
                 patch.object(app, "https_get", return_value=json.dumps(managed)) as get,
             ):
-                code, out, error = self.invoke("preview", "ai", "youtube")
+                code, out, error = self.invoke("get", "ai", "youtube")
                 self.assertEqual((code, error), (0, ""))
-                self.assertIn(f"Full report: {preview_path}", out)
+                self.assertIn(f"IP list: {ip_list_path}", out)
                 self.assertNotIn("192.0.2.0/24", out)
                 get.assert_not_called()
-                preview_text = preview_path.read_text(encoding="utf-8")
-                self.assertNotIn("router_diff", json.loads(preview_text))
+                ip_list_text = ip_list_path.read_text(encoding="utf-8")
+                self.assertNotIn("router_diff", json.loads(ip_list_text))
                 code, out, error = self.invoke("--config", str(config), "check")
                 self.assertEqual((code, error), (0, ""))
                 self.assertIn("0 to add, 0 to remove, 1 to keep, 0 unmanaged", out)
-                self.assertIn(f"Full report: {check_path}", out)
-                self.assertEqual(preview_path.read_text(encoding="utf-8"), preview_text)
+                self.assertIn(f"Deployment plan: {check_path}", out)
+                self.assertEqual(ip_list_path.read_text(encoding="utf-8"), ip_list_text)
                 checked = json.loads(check_path.read_text(encoding="utf-8"))
         self.assertEqual(checked["router_url"], "https://router.example.net")
+        self.assertEqual(checked["kind"], "deployment-plan")
+        self.assertEqual(checked["source"], {
+            "path": str(ip_list_path.absolute()), "sha256": sha256(ip_list_text.encode("utf-8")).hexdigest()
+        })
         self.assertEqual(checked["router_diff"], {
             "add": [], "remove": [], "keep": managed, "unmanaged": []
         })
@@ -197,16 +209,16 @@ class PrototypeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             report = Path(temp) / "custom.json"
             report.write_text(json.dumps({
-                "address_list": "iplist-vpn", "cidrs": ["192.0.2.0/24"],
+                "kind": "ip-list", "address_list": "iplist-vpn", "cidrs": ["192.0.2.0/24"],
             }), encoding="utf-8")
             config = Path(temp) / "config.toml"
             config.write_text('[routeros]\nurl = "https://router.example.net"\n', encoding="utf-8")
-            checked = Path(temp) / "check.json"
+            checked = Path(temp) / "deploy.json"
             with (
-                patch.object(app, "CHECK_REPORT", checked),
+                patch.object(app, "DEPLOY_PLAN_PATH", checked),
                 patch.object(app, "read_router_list", return_value=[]),
             ):
-                code, out, error = self.invoke("--config", str(config), "check", "--report", str(report))
+                code, out, error = self.invoke("--config", str(config), "check", "--input", str(report))
             self.assertEqual((code, error), (0, ""))
             self.assertIn("1 to add", out)
             self.assertEqual(json.loads(checked.read_text())["router_diff"]["add"], ["192.0.2.0/24"])
@@ -222,27 +234,28 @@ class PrototypeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config.toml"
             config.write_text("", encoding="utf-8")
-            preview = Path(temp) / "logs" / "preview.json"
+            preview = Path(temp) / "ip-list.json"
             wrong_path = Path(temp) / "logs" / "apply.rep"
-            with patch.object(app, "PREVIEW_REPORT", preview), patch.object(app, "https_get") as get:
+            with patch.object(app, "IP_LIST_PATH", preview), patch.object(app, "https_get") as get:
                 for args, path, hint in (
-                    (("check",), preview, "preview ai youtube"),
-                    (("apply", "--report", str(wrong_path)), wrong_path, "check to create logs/check.json"),
+                    (("check",), preview, "get ai youtube"),
+                    (("apply", "--input", str(wrong_path)), wrong_path, "check to create deploy.json"),
                 ):
                     with self.subTest(command=args[0]):
                         code, out, error = self.invoke("--config", str(config), *args)
                         self.assertEqual((code, out), (1, ""))
-                        self.assertIn(f"Report file not found: {path}", error)
+                        self.assertIn(f"File not found: {path}", error)
                         self.assertIn(hint, error)
             get.assert_not_called()
 
-    def test_apply_without_report_prints_an_example(self):
-        error = io.StringIO()
-        with redirect_stderr(error), self.assertRaises(SystemExit) as exit:
-            app.main(["--config", "config.toml", "apply"])
-        self.assertEqual(exit.exception.code, 2)
-        self.assertIn("Specify the checked report with --report.", error.getvalue())
-        self.assertIn("apply --report logs/check.json", error.getvalue())
+    def test_apply_uses_deploy_json_unless_input_is_set(self):
+        with patch.object(app, "apply_report") as apply, patch.object(app, "read_config", return_value={}):
+            self.assertEqual(self.invoke("--config", "config.toml", "apply"), (0, "", ""))
+            self.assertEqual(apply.call_args.args[2], Path("deploy.json"))
+            self.assertEqual(
+                self.invoke("--config", "config.toml", "apply", "--input", "custom.json"), (0, "", "")
+            )
+            self.assertEqual(apply.call_args.args[2], Path("custom.json"))
 
     def test_report_errors_explain_invalid_json_and_an_unchecked_plan(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -250,17 +263,17 @@ class PrototypeTests(unittest.TestCase):
             config.write_text("", encoding="utf-8")
             report = Path(temp) / "report.json"
             report.write_text("{", encoding="utf-8")
-            code, out, error = self.invoke("--config", str(config), "check", "--report", str(report))
+            code, out, error = self.invoke("--config", str(config), "check", "--input", str(report))
             self.assertEqual((code, out), (1, ""))
             self.assertIn("at line 1, column 2", error)
             report.write_text(
-                json.dumps({"address_list": "iplist-vpn", "cidrs": ["192.0.2.0/24"]}),
+                json.dumps({"kind": "ip-list", "address_list": "iplist-vpn", "cidrs": ["192.0.2.0/24"]}),
                 encoding="utf-8",
             )
-            code, out, error = self.invoke("--config", str(config), "apply", "--report", str(report))
+            code, out, error = self.invoke("--config", str(config), "apply", "--input", str(report))
             self.assertEqual((code, out), (1, ""))
-            self.assertIn("has no RouterOS comparison", error)
-            self.assertIn("check to create logs/check.json", error)
+            self.assertIn("is not a valid deployment-plan file", error)
+            self.assertIn("check to create deploy.json", error)
 
     def test_apply_updates_managed_rows_and_is_safe_to_repeat(self):
         self.exercise_apply()
@@ -271,7 +284,10 @@ class PrototypeTests(unittest.TestCase):
     def test_apply_rejects_a_stale_plan_before_writing(self):
         self.exercise_apply(stale=True)
 
-    def exercise_apply(self, *, fail_delete=False, stale=False):
+    def test_apply_rejects_a_changed_input_list_before_contacting_router(self):
+        self.exercise_apply(source_changed=True)
+
+    def exercise_apply(self, *, fail_delete=False, stale=False, source_changed=False):
         target = "https://router.example.net"
         settings = {"url": target, "username": "writer", "password": "fake-secret"}
         old = {".id": "*1", "list": "iplist-vpn", "address": "198.51.100.1",
@@ -294,28 +310,41 @@ class PrototypeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            report = root / "report.json"
-            report.write_text(json.dumps({
-                "router_url": target, "address_list": "iplist-vpn",
-                "cidrs": desired, "router_diff": plan,
+            ip_list = root / "ip-list.json"
+            ip_list.write_text(json.dumps({
+                "kind": "ip-list", "address_list": "iplist-vpn", "cidrs": desired,
             }), encoding="utf-8")
+            report = root / "deploy.json"
+            report.write_text(json.dumps({
+                "kind": "deployment-plan", "router_url": target, "address_list": "iplist-vpn",
+                "cidrs": desired, "router_diff": plan,
+                "source": {"path": str(ip_list), "sha256": sha256(ip_list.read_bytes()).hexdigest()},
+            }), encoding="utf-8")
+            if source_changed:
+                ip_list.write_text(json.dumps({
+                    "kind": "ip-list", "address_list": "iplist-vpn", "cidrs": ["203.0.113.2/32"],
+                }), encoding="utf-8")
             if stale:
                 rows[0] = {**old, "address": "198.51.100.2"}
             with (
-                patch.object(app, "PREVIEW_REPORT", root / "logs" / "preview.json"),
-                patch.object(app, "fetch_router_list", side_effect=lambda *args: list(rows)),
+                patch.object(app, "APPLY_LOG_DIR", root / "logs"),
+                patch.object(app, "fetch_router_list", side_effect=lambda *args: list(rows)) as read,
                 patch.object(app, "https_request", side_effect=write),
                 redirect_stdout(io.StringIO()),
             ):
-                if stale or fail_delete:
-                    message = "changed since preview" if stale else "Restored managed entries"
+                if source_changed:
+                    with self.assertRaisesRegex(app.ManagerError, "changed since check"):
+                        app.apply_report(settings, root / "config.toml", report)
+                    read.assert_not_called()
+                elif stale or fail_delete:
+                    message = "changed since check" if stale else "Restored managed entries"
                     with self.assertRaisesRegex(app.ManagerError, message):
                         app.apply_report(settings, root / "config.toml", report)
                 else:
                     app.apply_report(settings, root / "config.toml", report)
                     app.apply_report(settings, root / "config.toml", report)
             snapshots = list((root / "logs").glob("apply-snapshot-*.json"))
-            if stale:
+            if stale or source_changed:
                 self.assertEqual((operations, snapshots), ([], []))
                 return
             self.assertEqual(len(snapshots), 1)

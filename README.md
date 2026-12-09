@@ -2,57 +2,55 @@
 
 A command-line tool for Linux that builds an IPv4 destination address list from selected IPList categories. The target MikroTik address list is `iplist-vpn`. RouterOS can use this list as a destination match in separately configured policy-based routing (PBR) rules.
 
-## Prototype
+## Workflow
 
-The prototype runs on demand with Python 3.11 or later and uses the standard library. It can list categories, build and verify a proposed address list, and check read access to RouterOS.
+The tool runs on demand with Python 3.11 or later and uses the standard library.
+
+```sh
+./iplist_manager.py get ai youtube
+./iplist_manager.py --config config.toml check
+./iplist_manager.py --config config.toml apply
+```
 
 | Command | Description |
 | --- | --- |
-| `categories [--file FILE]` | List categories with IPv4 entries from IPList or a saved MikroTik export. |
-| `preview [--file FILE] [--json] [CATEGORY ...]` | Show a summary and save the full JSON report. When downloading from IPList, specify at least one category. With `--file`, specify the categories to include or leave them out to use every category in the file. |
-| `--config FILE check [--report FILE]` | Compare the preview report with MikroTik and save the checked plan. |
-| `--config FILE apply --report FILE` | Apply a checked plan and verify the resulting list. |
-| `--config FILE check-router` | Read `iplist-vpn` over RouterOS REST and report the entry count. |
+| `categories [--file FILE]` | List categories from IPList or a saved MikroTik export. |
+| `get [--input FILE] [--json] [CATEGORY ...]` | Build `ip-list.json` from IPList or a saved MikroTik export. |
+| `--config FILE check [--input FILE]` | Read `ip-list.json`, compare it with MikroTik, and write `deploy.json`. |
+| `--config FILE apply [--input FILE]` | Read `deploy.json`, apply the checked changes, and verify the resulting list. |
+| `--config FILE check-router` | Test RouterOS read access and show the address-list entry count. |
+
+Run `./iplist_manager.py` for examples or `./iplist_manager.py COMMAND --help` for command options. Put `--config FILE` before the command.
+
+### Get an IP list
+
+With no `--input`, `get` downloads IPList's MikroTik CIDRv4 export and requires at least one named category. To work offline, pass a saved export in MikroTik format:
 
 ```sh
-./iplist_manager.py categories
-./iplist_manager.py preview ai youtube
+./iplist_manager.py get --input ip-list-compress.txt
+./iplist_manager.py get --input ip-list-compress.txt ai youtube
 ```
 
-Use `--file` with `categories` or `preview` to work offline or reproduce a result from a saved IPList export in MikroTik format. The option takes the input file path.
+The first command includes all categories in the file. The second includes only `ai` and `youtube`. Both modes aggregate overlapping and adjacent CIDRs and verify that the exact IPv4 coverage is preserved. [IPList](https://github.com/rekryt/iplist)
+
+By default, `get` prints a summary and writes `ip-list.json` in the current directory. With `--json`, it prints the full list and metadata to standard output. Redirect that output to a file if you want to pass it to `check`.
+
+### Check and apply
+
+To use custom input paths:
 
 ```sh
-./iplist_manager.py preview --file ip-list-compress.txt
+./iplist_manager.py --config config.toml check --input another-ip-list.json
+./iplist_manager.py --config config.toml apply --input another-deploy.json
 ```
 
-Run `./iplist_manager.py` or `./iplist_manager.py --help` to see the available commands and examples. Run `./iplist_manager.py COMMAND --help` for command-specific options. Put `--config FILE` before the command.
+`check` only reads RouterOS and always writes its plan to `deploy.json` in the current directory. The plan includes the RouterOS URL, the source file path and checksum, and the proposed changes. Only static entries with the exact comment `iplist-manager` are managed.
 
-The preview combines duplicates, nested networks, and adjacent CIDRs where possible. It compares IPv4 address ranges before and after aggregation to verify that the exact set of covered addresses is preserved. The live preview uses IPList's MikroTik CIDRv4 export, including IPList's default substitutions. [IPList](https://github.com/rekryt/iplist)
+`apply` requires the RouterOS `write` policy. It checks the source file and the router before making changes. Run `check` again if the source file moved or its content changed, or if the managed entries no longer match the plan. A repeated apply with the same plan produces no changes once the router matches it.
 
-By default, `preview` prints counts and saves the full report to `logs/preview.json` in the current directory. Each successful preview replaces the previous report. Git ignores `logs/` in this repository. Use `--json` to print the full report to standard output for scripts.
+Before modifying the router, `apply` saves a snapshot under `logs/apply-snapshot-*.json`. It adds new CIDRs before removing obsolete managed entries and reads back the result. If an update fails, it attempts to restore the previous managed entries and reports whether recovery could be verified.
 
-## Compare a preview with MikroTik
-
-```sh
-./iplist_manager.py preview ai youtube
-./iplist_manager.py --config config.toml check
-```
-
-`check` reads `logs/preview.json` by default. To use a different preview report, pass `check --report FILE`. It reads `iplist-vpn` from MikroTik and shows counts for entries to add, remove, or keep, plus unmanaged entries. The full plan, including `router_diff`, goes to `logs/check.json`.
-
-A static entry is managed when its comment is exactly `iplist-manager`. Manual and dynamic entries appear under `unmanaged`, and the plan accounts for desired CIDRs using managed entries.
-
-## Apply a checked report
-
-Review the output from `check`, then pass the path to its report explicitly. The default output from `check` is `logs/check.json`.
-
-```sh
-./iplist_manager.py --config config.toml apply --report logs/check.json
-```
-
-`apply` requires the RouterOS `write` policy in addition to the read policies. It checks the report's RouterOS URL and verifies the managed entries still match the plan. It saves the original list to `logs/apply-snapshot-*.json`, adds new CIDRs before removing obsolete managed entries, and reads back the result. If a change fails, it attempts to restore the prior managed entries and reports whether recovery could be verified.
-
-Running the same report again after a successful apply produces no changes. Run `check` again if the managed entries have changed since that report. A lock serializes applies started from the same directory.
+Git ignores `ip-list.json`, `deploy.json`, and `logs/`.
 
 ## RouterOS connection
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 
-"""Preview IPv4 destination lists and check read access to RouterOS."""
+"""Build and deploy IPv4 destination lists to RouterOS."""
 
 import argparse
 import base64
 from collections import Counter
 import fcntl
+from hashlib import sha256
 import http.client
 from ipaddress import IPv4Network, collapse_addresses
 import json
@@ -21,11 +22,13 @@ from urllib.parse import urlencode, urlsplit
 IPLIST_URL = "https://iplist.opencck.org/"
 LIST_NAME = "iplist-vpn"
 MANAGED_COMMENT = "iplist-manager"
-PREVIEW_REPORT = Path("logs/preview.json")
-CHECK_REPORT = Path("logs/check.json")
-CREATE_PREVIEW = "Run ./iplist_manager.py preview ai youtube to create logs/preview.json."
-CREATE_CHECK = "Run ./iplist_manager.py --config config.toml check to create logs/check.json."
-APPLY_CHECK = "Run ./iplist_manager.py --config config.toml apply --report logs/check.json."
+IP_LIST_PATH = Path("ip-list.json")
+DEPLOY_PLAN_PATH = Path("deploy.json")
+APPLY_LOG_DIR = Path("logs")
+IP_LIST_KIND = "ip-list"
+DEPLOY_PLAN_KIND = "deployment-plan"
+CREATE_IP_LIST = "Run ./iplist_manager.py get ai youtube to create ip-list.json."
+CREATE_PLAN = "Run ./iplist_manager.py --config config.toml check to create deploy.json."
 ROUTER_LIST_PATH = "/rest/ip/firewall/address-list"
 ROUTER_LIST_FIELDS = ".id,list,address,comment,disabled,dynamic"
 CATEGORY = re.compile(r"[a-zA-Z0-9_-]+")
@@ -89,7 +92,7 @@ def address_spans(networks):
     return spans
 
 
-def preview(networks, categories):
+def build_ip_list(networks, categories):
     missing = categories - networks.keys()
     if missing:
         raise ManagerError(f"No IPv4 entries for: {', '.join(sorted(missing))}")
@@ -101,6 +104,7 @@ def preview(networks, categories):
         raise ManagerError("Could not verify the address coverage of the proposed list")
 
     return {
+        "kind": IP_LIST_KIND,
         "address_list": LIST_NAME,
         "categories": counts,
         "input_entries": len(selected),
@@ -303,13 +307,14 @@ def remove_router_entry(url, options, row):
     https_request(url, f"{ROUTER_LIST_PATH}/{row['.id']}", "RouterOS", **options, method="DELETE")
 
 
-def read_report(path, *, next_step):
+def read_document(path, *, kind, next_step):
     try:
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        text = raw.decode("utf-8-sig")
     except FileNotFoundError as error:
-        raise ManagerError(f"Report file not found: {path}. {next_step}") from error
+        raise ManagerError(f"File not found: {path}. {next_step}") from error
     except (OSError, UnicodeError) as error:
-        raise ManagerError(f"Could not read report {path}: {error}. {next_step}") from error
+        raise ManagerError(f"Could not read {path}: {error}. {next_step}") from error
 
     try:
         report = json.loads(text)
@@ -318,18 +323,20 @@ def read_report(path, *, next_step):
             f"Invalid JSON in {path} at line {error.lineno}, column {error.colno}: "
             f"{error.msg}. {next_step}"
         ) from error
-    if not isinstance(report, dict) or report.get("address_list") != LIST_NAME:
-        raise ManagerError(f"Report {path} must target {LIST_NAME}. {next_step}")
+    if not isinstance(report, dict) or report.get("kind") != kind:
+        raise ManagerError(f"{path} is not a valid {kind} file. {next_step}")
+    if report.get("address_list") != LIST_NAME:
+        raise ManagerError(f"{path} must target {LIST_NAME}. {next_step}")
     cidrs = report.get("cidrs")
     if not isinstance(cidrs, list) or not cidrs or any(not isinstance(cidr, str) for cidr in cidrs):
-        raise ManagerError("The preview report must contain at least one IPv4 CIDR")
+        raise ManagerError(f"{path} must contain at least one IPv4 CIDR. {next_step}")
     try:
         canonical = [str(cidr) for cidr in collapse_addresses(IPv4Network(cidr) for cidr in cidrs)]
     except ValueError as error:
-        raise ManagerError("The preview report contains an invalid IPv4 CIDR") from error
+        raise ManagerError(f"{path} contains an invalid IPv4 CIDR. {next_step}") from error
     if cidrs != canonical:
-        raise ManagerError("The preview report must contain sorted, aggregated IPv4 CIDRs")
-    return report
+        raise ManagerError(f"{path} must contain sorted, aggregated IPv4 CIDRs. {next_step}")
+    return report, sha256(raw).hexdigest()
 
 
 def restore_managed_list(url, options, before, attempted_adds):
@@ -355,9 +362,18 @@ def restore_managed_list(url, options, before, attempted_adds):
 
 
 def apply_report(settings, config_path, report_path):
-    report = read_report(report_path, next_step=CREATE_CHECK)
-    if not isinstance(report.get("router_diff"), dict) or not isinstance(report.get("router_url"), str):
-        raise ManagerError(f"Report {report_path} has no RouterOS comparison. {CREATE_CHECK}")
+    report, _ = read_document(report_path, kind=DEPLOY_PLAN_KIND, next_step=CREATE_PLAN)
+    source = report.get("source")
+    if (
+        not isinstance(report.get("router_diff"), dict)
+        or not isinstance(report.get("router_url"), str)
+        or not isinstance(source, dict)
+        or not isinstance(source.get("path"), str)
+        or not Path(source["path"]).is_absolute()
+        or not isinstance(source.get("sha256"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", source["sha256"])
+    ):
+        raise ManagerError(f"Deployment plan {report_path} is incomplete. {CREATE_PLAN}")
     url, options = router_connection(settings, config_path)
     target = url.geturl().rstrip("/")
     if report["router_url"] != target:
@@ -366,20 +382,24 @@ def apply_report(settings, config_path, report_path):
             "Run check with the same configuration file you use for apply."
         )
     cidrs = report["cidrs"]
-    log_dir = PREVIEW_REPORT.parent
+    log_dir = APPLY_LOG_DIR
     log_dir.mkdir(parents=True, exist_ok=True)
     with (log_dir / "apply.lock").open("a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ManagerError("Another apply is running in this directory") from error
+        source_path = Path(source["path"])
+        ip_list, digest = read_document(source_path, kind=IP_LIST_KIND, next_step=CREATE_PLAN)
+        if digest != source["sha256"] or ip_list["cidrs"] != cidrs:
+            raise ManagerError(f"Input list {source_path} changed since check. {CREATE_PLAN}")
         before = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
         diff = compare_router_list(cidrs, before)
         if not (diff["add"] or diff["remove"]):
             print(f"{LIST_NAME} is up to date. No changes.")
             return
         if any(diff[key] != report["router_diff"].get(key) for key in ("add", "remove", "keep")):
-            raise ManagerError("RouterOS entries changed since preview. Run check again.")
+            raise ManagerError("RouterOS entries changed since check. Run check again.")
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=log_dir, prefix="apply-snapshot-",
             suffix=".json", delete=False,
@@ -433,29 +453,32 @@ def save_report(report, path):
         temporary_path.unlink(missing_ok=True)
 
 
-def print_preview_summary(plan):
+def print_ip_list_summary(plan):
     print(f"Address list: {plan['address_list']}")
     categories = ", ".join(plan["categories"])
     print(f"Categories ({len(plan['categories'])}): {categories}")
     print(f"CIDR entries: {plan['input_entries']:,} input, {plan['output_entries']:,} proposed")
     print(f"IPv4 address coverage: {plan['covered_ipv4_addresses']:,}")
-    print(f"Full report: {PREVIEW_REPORT}")
+    print(f"IP list: {IP_LIST_PATH}")
 
 
-def check_report(settings, config_path, report_path):
-    plan = read_report(report_path, next_step=CREATE_PREVIEW)
+def check_report(settings, config_path, input_path):
+    input_path = input_path.absolute()
+    plan, digest = read_document(input_path, kind=IP_LIST_KIND, next_step=CREATE_IP_LIST)
     rows = read_router_list(settings, config_path, properties=ROUTER_LIST_FIELDS)
+    plan["kind"] = DEPLOY_PLAN_KIND
+    plan["source"] = {"path": str(input_path), "sha256": digest}
     plan["router_url"] = https_url(settings["url"], "routeros.url").geturl().rstrip("/")
     diff = compare_router_list(plan["cidrs"], rows)
     plan["router_diff"] = diff
-    save_report(plan, CHECK_REPORT)
+    save_report(plan, DEPLOY_PLAN_PATH)
     print(f"Address list: {LIST_NAME}")
     print(f"RouterOS: {plan['router_url']}")
     print(
         f"RouterOS plan: {len(diff['add']):,} to add, {len(diff['remove']):,} to remove, "
         f"{len(diff['keep']):,} to keep, {len(diff['unmanaged']):,} unmanaged"
     )
-    print(f"Full report: {CHECK_REPORT}")
+    print(f"Deployment plan: {DEPLOY_PLAN_PATH}")
 
 
 def main(argv=None):
@@ -469,20 +492,20 @@ def main(argv=None):
             "Build an IPv4 destination list from IPList categories.\n\n"
             "Commands:\n"
             "  categories     Show available categories.\n"
-            f"  preview        Summarize the proposed {LIST_NAME} list and save a report.\n"
-            f"  check          Compare a preview report with {LIST_NAME} on MikroTik.\n"
-            f"  apply          Apply a checked report to {LIST_NAME}.\n"
+            "  get            Build ip-list.json from IPList or a saved MikroTik export.\n"
+            f"  check          Compare the IP list with {LIST_NAME} and save deploy.json.\n"
+            f"  apply          Apply the deployment plan to {LIST_NAME}.\n"
             "  check-router   Test RouterOS read access."
         ),
         epilog=(
             "Examples:\n"
             f"  {program} categories\n"
-            f"  {program} preview ai youtube\n"
+            f"  {program} get ai youtube\n"
             f"  {program} --config config.toml check\n"
-            f"  {program} --config config.toml apply --report logs/check.json\n"
+            f"  {program} --config config.toml apply\n"
             f"  {program} --config config.toml check-router\n\n"
-            "Offline preview from a saved IPList export in MikroTik format:\n"
-            f"  {program} preview --file ip-list-compress.txt\n\n"
+            "Offline input from a saved IPList export in MikroTik format:\n"
+            f"  {program} get --input ip-list-compress.txt\n\n"
             f"Run {program} COMMAND --help for command-specific options."
         ),
     )
@@ -501,28 +524,26 @@ def main(argv=None):
         "categories",
         description="Show IPv4 categories available from IPList or a saved MikroTik export.",
     )
-    preview_parser = commands.add_parser(
-        "preview",
+    categories_parser.add_argument(
+        "--file", type=Path, metavar="FILE", help="List categories in a saved MikroTik export."
+    )
+    get_parser = commands.add_parser(
+        "get",
         description=(
-            f"Summarize the proposed {LIST_NAME} list and save a JSON report. "
-            "When downloading from IPList, specify at least one category. "
-            "With --file, specify the categories to include or leave them out "
-            "to use every category in the file."
+            "Build ip-list.json from IPList or a saved MikroTik export. "
+            "For a download, specify at least one category. With --input and no category "
+            "arguments, all categories in the file are included."
         ),
     )
-    for command in (categories_parser, preview_parser):
-        command.add_argument(
-            "--file",
-            type=Path,
-            metavar="FILE",
-            help="Use a saved IPList export in MikroTik format as offline input.",
-        )
-    preview_parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print the full JSON report to stdout instead of saving it to logs/preview.json.",
+    get_parser.add_argument(
+        "--input", type=Path, metavar="FILE",
+        help="Read a saved IPList export in MikroTik format without using the network.",
     )
-    preview_parser.add_argument(
+    get_parser.add_argument(
+        "--json", action="store_true",
+        help="Print JSON to stdout instead of writing ip-list.json.",
+    )
+    get_parser.add_argument(
         "categories", nargs="*", metavar="CATEGORY", help="IPv4 category names to include."
     )
     commands.add_parser(
@@ -534,39 +555,36 @@ def main(argv=None):
         ),
     )
     check_parser = commands.add_parser(
-        "check", description="Compare a preview report with MikroTik and save logs/check.json."
+        "check", description="Compare the IP list with MikroTik and save deploy.json."
     )
     check_parser.add_argument(
-        "--report", type=Path, metavar="FILE", default=PREVIEW_REPORT,
-        help="Path to the preview report (default: logs/preview.json).",
+        "--input", type=Path, metavar="FILE", default=IP_LIST_PATH,
+        help="Path to the IP list (default: ip-list.json).",
     )
     apply_parser = commands.add_parser(
         "apply",
-        usage=f"{program} --config FILE apply --report FILE",
-        description="Apply a saved check report and verify RouterOS.",
-        epilog=APPLY_CHECK,
+        usage=f"{program} --config FILE apply [--input FILE]",
+        description="Apply a deployment plan from check and verify RouterOS.",
     )
     apply_parser.add_argument(
-        "--report", type=Path, metavar="FILE",
-        help="Required path to the reviewed check report (usually logs/check.json).",
+        "--input", type=Path, metavar="FILE", default=DEPLOY_PLAN_PATH,
+        help="Path to the deployment plan (default: deploy.json).",
     )
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         parser.print_help()
         return 0
     args = parser.parse_args(argv)
-    if args.command == "apply" and args.report is None:
-        apply_parser.error(f"Specify the checked report with --report. {APPLY_CHECK}")
 
     try:
         if args.command in ("check", "apply") and args.config is None:
             raise ManagerError(f"Use --config FILE before {args.command} to specify RouterOS")
         config = read_config(args.config)
         if args.command == "check":
-            check_report(config.get("routeros", {}), args.config, args.report)
+            check_report(config.get("routeros", {}), args.config, args.input)
             return 0
         if args.command == "apply":
-            apply_report(config.get("routeros", {}), args.config, args.report)
+            apply_report(config.get("routeros", {}), args.config, args.input)
             return 0
         if args.command == "check-router":
             count = check_router(config.get("routeros", {}), args.config)
@@ -586,23 +604,26 @@ def main(argv=None):
         categories = set(args.categories)
         if any(not CATEGORY.fullmatch(name) for name in categories):
             raise ManagerError("Category names may contain letters, digits, hyphens, and underscores")
-        if args.file is not None:
-            networks = parse_export(args.file.read_text(encoding="utf-8-sig"))
+        if args.input is not None:
+            try:
+                networks = parse_export(args.input.read_text(encoding="utf-8-sig"))
+            except (ManagerError, OSError, UnicodeError) as error:
+                raise ManagerError(f"Could not use {args.input} as a MikroTik export: {error}") from error
             categories = categories or set(networks)
         else:
             if not categories:
-                raise ManagerError("Specify at least one category or a local export with --file")
+                raise ManagerError("Specify at least one category to download, or use --input FILE for a saved MikroTik export")
             options = [("format", "mikrotik"), ("data", "cidr4")]
             options.extend(("group", name) for name in sorted(categories))
             networks = parse_export(fetch_iplist(iplist, options))
             if networks.keys() - categories:
                 raise ManagerError("IPList returned categories outside the requested set")
-        plan = preview(networks, categories)
+        plan = build_ip_list(networks, categories)
         if args.json:
             print(json.dumps(plan, indent=2))
         else:
-            save_report(plan, PREVIEW_REPORT)
-            print_preview_summary(plan)
+            save_report(plan, IP_LIST_PATH)
+            print_ip_list_summary(plan)
         return 0
     except (ManagerError, OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
