@@ -5,6 +5,7 @@
 import argparse
 import base64
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 import fcntl
 from hashlib import sha256
 import http.client
@@ -365,6 +366,61 @@ def restore_managed_list(url, options, before, attempted_adds):
         raise ManagerError("The restored managed list does not match the snapshot")
 
 
+@contextmanager
+def router_write_lock():
+    APPLY_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (APPLY_LOG_DIR / "apply.lock").open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ManagerError("Another apply or remove is running in this directory") from error
+        yield
+
+
+def update_router_list(url, options, before, *, add, remove, operation):
+    target = url.geturl().rstrip("/")
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=APPLY_LOG_DIR, prefix=f"{operation}-snapshot-",
+        suffix=".json", delete=False,
+    ) as file:
+        snapshot = file.name
+        json.dump({"router_url": target, "address_list": LIST_NAME, "entries": before}, file, indent=2)
+        file.write("\n")
+    attempted_adds = set()
+    try:
+        for cidr in add:
+            attempted_adds.add(cidr)
+            add_router_entry(url, options, cidr)
+        if remove:
+            current = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+            by_id = {row[".id"]: row for row in current if ".id" in row}
+            if any(by_id.get(row[".id"]) != row for row in remove):
+                raise ManagerError("A planned removal changed before deletion")
+            for row in remove:
+                remove_router_entry(url, options, row)
+        after = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+        compare_router_list([], after)
+        removed_ids = {row[".id"] for row in remove}
+        expected = Counter(
+            row_state(row) for row in before if is_managed(row) and row[".id"] not in removed_ids
+        )
+        expected.update((cidr, False) for cidr in add)
+        if Counter(row_state(row) for row in after if is_managed(row)) != expected:
+            raise ManagerError("RouterOS verification did not match the requested changes")
+    except (ManagerError, OSError, UnicodeError, KeyboardInterrupt) as error:
+        reason = str(error) or "Interrupted"
+        try:
+            restore_managed_list(url, options, before, attempted_adds)
+        except (ManagerError, OSError, UnicodeError) as recovery_error:
+            raise ManagerError(
+                f"{operation.capitalize()} failed: {reason}. Rollback could not be verified: {recovery_error}. "
+                f"Snapshot: {snapshot}"
+            ) from error
+        raise ManagerError(f"{operation.capitalize()} failed: {reason}. Restored managed entries. Snapshot: {snapshot}") from error
+
+    return snapshot
+
+
 def apply_report(settings, config_path, report_path):
     report, _ = read_document(report_path, kind=DEPLOY_PLAN_KIND, next_step=SELECT_PLAN)
     source = report.get("source")
@@ -386,13 +442,7 @@ def apply_report(settings, config_path, report_path):
             "Run check with the same configuration file you use for apply."
         )
     cidrs = report["cidrs"]
-    log_dir = APPLY_LOG_DIR
-    log_dir.mkdir(parents=True, exist_ok=True)
-    with (log_dir / "apply.lock").open("a", encoding="utf-8") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ManagerError("Another apply is running in this directory") from error
+    with router_write_lock():
         source_path = Path(source["path"])
         ip_list, digest = read_document(source_path, kind=IP_LIST_KIND, next_step=CREATE_PLAN)
         if digest != source["sha256"] or ip_list["cidrs"] != cidrs:
@@ -404,42 +454,41 @@ def apply_report(settings, config_path, report_path):
             return
         if any(diff[key] != report["router_diff"].get(key) for key in ("add", "remove", "keep")):
             raise ManagerError("RouterOS entries changed since check. Run check again.")
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=log_dir, prefix="apply-snapshot-",
-            suffix=".json", delete=False,
-        ) as file:
-            snapshot = file.name
-            json.dump({"router_url": target, "address_list": LIST_NAME, "entries": before}, file, indent=2)
-            file.write("\n")
-        attempted_adds = set()
-        try:
-            for cidr in diff["add"]:
-                attempted_adds.add(cidr)
-                add_router_entry(url, options, cidr)
-            if diff["remove"]:
-                current = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
-                by_id = {row[".id"]: row for row in current if ".id" in row}
-                if any(by_id.get(row[".id"]) != row for row in diff["remove"]):
-                    raise ManagerError("A planned removal changed during apply")
-                for row in diff["remove"]:
-                    remove_router_entry(url, options, row)
-            after = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
-            remaining = compare_router_list(cidrs, after)
-            if remaining["add"] or remaining["remove"]:
-                raise ManagerError("RouterOS verification did not match the applied report")
-        except (ManagerError, OSError, UnicodeError, KeyboardInterrupt) as error:
-            reason = str(error) or "Interrupted"
-            try:
-                restore_managed_list(url, options, before, attempted_adds)
-            except (ManagerError, OSError, UnicodeError) as recovery_error:
-                raise ManagerError(
-                    f"Apply failed: {reason}. Rollback could not be verified: {recovery_error}. "
-                    f"Snapshot: {snapshot}"
-                ) from error
-            raise ManagerError(f"Apply failed: {reason}. Restored managed entries. Snapshot: {snapshot}") from error
+        snapshot = update_router_list(
+            url, options, before, add=diff["add"], remove=diff["remove"], operation="apply"
+        )
 
         print(f"Applied {LIST_NAME}: {len(diff['add']):,} added, {len(diff['remove']):,} removed.")
         print(f"Snapshot: {snapshot}")
+
+
+def remove_entries(settings, config_path, addresses, *, remove_all, dry_run):
+    try:
+        requested = {IPv4Network(address) for address in addresses}
+    except ValueError as error:
+        raise ManagerError(f"Specify a valid IPv4 address or exact CIDR: {error}") from error
+
+    url, options = router_connection(settings, config_path)
+    with nullcontext() if dry_run else router_write_lock():
+        before = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+        managed = compare_router_list([], before)["remove"]
+        selected = [
+            row for row in managed
+            if remove_all or IPv4Network(row["address"]) in requested
+        ]
+        missing = requested - {IPv4Network(row["address"]) for row in selected}
+        if missing:
+            print("No exact managed entry for: " + ", ".join(map(str, sorted(missing))))
+        if dry_run:
+            print(f"Dry run: {len(selected):,} managed entries would be removed from {LIST_NAME}.")
+        elif selected:
+            snapshot = update_router_list(
+                url, options, before, add=[], remove=selected, operation="remove"
+            )
+            print(f"Removed {len(selected):,} managed entries from {LIST_NAME}.")
+            print(f"Snapshot: {snapshot}")
+        else:
+            print(f"No matching managed entries in {LIST_NAME}. No changes.")
 
 
 def save_report(report, path):
@@ -499,6 +548,7 @@ def main(argv=None):
             f"  get            Build {IP_LIST_PATH} from an IPList export.\n"
             f"  check          Compare the IP list with {LIST_NAME} and save {DEPLOY_PLAN_PATH}.\n"
             f"  apply          Apply the deployment plan to {LIST_NAME}.\n"
+            f"  remove         Delete selected managed entries from {LIST_NAME}.\n"
             "  check-router   Test RouterOS read access."
         ),
         epilog=(
@@ -507,6 +557,7 @@ def main(argv=None):
             f"  {program} get ai youtube\n"
             f"  {program} --config config.toml check\n"
             f"  {program} --config config.toml apply\n"
+            f"  {program} --config config.toml remove --all --dry-run\n"
             f"  {program} --config config.toml check-router\n\n"
             "Offline input from a saved IPList export in MikroTik format:\n"
             f"  {program} get --input ip-list-compress.txt\n\n"
@@ -519,7 +570,7 @@ def main(argv=None):
         "--config",
         type=Path,
         metavar="FILE",
-        help="Read TOML settings. Required for check, apply, and check-router.",
+        help="Read TOML settings. Required for commands that contact MikroTik.",
     )
     commands = parser.add_subparsers(
         dest="command", required=True, prog=program, help=argparse.SUPPRESS
@@ -574,14 +625,31 @@ def main(argv=None):
         "--input", type=Path, metavar="FILE", default=DEPLOY_PLAN_PATH,
         help=f"Path to the deployment plan (default: {DEPLOY_PLAN_PATH}).",
     )
+    remove_parser = commands.add_parser(
+        "remove",
+        usage=f"{program} --config FILE remove (--all | IP/CIDR ...) [--dry-run]",
+        description=(
+            f"Remove managed static entries from {LIST_NAME}. "
+            "An IP matches only its exact /32 entry. Use --dry-run to see the count before deleting."
+        ),
+    )
+    remove_parser.add_argument("--all", action="store_true", help="Select every managed entry.")
+    remove_parser.add_argument("--dry-run", action="store_true", help="Show what would be removed.")
+    remove_parser.add_argument("addresses", metavar="IP/CIDR", nargs="*", help="Exact IPv4 entries to remove.")
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         parser.print_help()
         return 0
     args = parser.parse_args(argv)
+    if args.command == "remove":
+        if args.all and args.addresses:
+            remove_parser.error("Choose --all or specific IP/CIDR entries.")
+        if not (args.all or args.addresses):
+            remove_parser.print_help()
+            return 0
 
     try:
-        if args.command in ("check", "apply", "check-router") and args.config is None:
+        if args.command in ("check", "apply", "remove", "check-router") and args.config is None:
             raise ManagerError(
                 f"Use --config FILE before {args.command} to specify RouterOS. "
                 f"Example: {program} --config config.toml {args.command}. "
@@ -593,6 +661,12 @@ def main(argv=None):
             return 0
         if args.command == "apply":
             apply_report(config.get("routeros", {}), args.config, args.input)
+            return 0
+        if args.command == "remove":
+            remove_entries(
+                config.get("routeros", {}), args.config, args.addresses,
+                remove_all=args.all, dry_run=args.dry_run,
+            )
             return 0
         if args.command == "check-router":
             count = check_router(config.get("routeros", {}), args.config)

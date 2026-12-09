@@ -278,6 +278,95 @@ class PrototypeTests(unittest.TestCase):
             self.assertIn("is not a valid deployment-plan file", error)
             self.assertIn("check to create json/deploy.json", error)
 
+    def test_remove_exact_host_leaves_broader_manual_and_dynamic_entries(self):
+        self.exercise_remove(["192.0.2.1", "192.0.2.2"], ["*1"])
+
+    def test_remove_all_dry_run_does_not_write_or_create_snapshots(self):
+        self.exercise_remove(["--all", "--dry-run"], [], dry_run=True)
+
+    def test_remove_all_deletes_only_managed_static_entries(self):
+        self.exercise_remove(["--all"], ["*1", "*2"])
+
+    def test_remove_restores_managed_rows_after_a_partial_failure(self):
+        self.exercise_remove(["--all"], ["*1", "*2"], fail=True)
+
+    def exercise_remove(self, args, deleted_ids, *, dry_run=False, fail=False):
+        first = {".id": "*1", "list": "iplist-vpn", "address": "192.0.2.1", "comment": "iplist-manager"}
+        broad = {".id": "*2", "list": "iplist-vpn", "address": "192.0.2.0/24", "comment": "iplist-manager"}
+        manual = {".id": "*3", "list": "iplist-vpn", "address": "192.0.2.1", "comment": "manual"}
+        dynamic = {".id": "*4", "list": "iplist-vpn", "address": "192.0.2.1",
+                   "comment": "iplist-manager", "dynamic": "true"}
+        rows = [first, broad, manual, dynamic]
+        before = list(rows)
+        deletes = []
+        puts = []
+
+        def write(url, target, service, *, method, data=None, **options):
+            if method == "DELETE":
+                row_id = target.rsplit("/", 1)[-1]
+                deletes.append(row_id)
+                if fail and row_id == "*2":
+                    raise app.ManagerError("Delete failed")
+                rows[:] = [row for row in rows if row[".id"] != row_id]
+            elif method == "PUT":
+                puts.append(data["address"])
+                rows.append({**data, ".id": "*5"})
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            config = root / "config.toml"
+            config.write_text(
+                '[routeros]\nurl = "https://router.example.net"\n'
+                'username = "writer"\npassword = "fake-secret"\n', encoding="utf-8"
+            )
+            logs = root / "logs"
+            with (
+                patch.object(app, "APPLY_LOG_DIR", logs),
+                patch.object(app, "fetch_router_list", side_effect=lambda *unused: list(rows)),
+                patch.object(app, "https_request", side_effect=write),
+            ):
+                code, out, error = self.invoke("--config", str(config), "remove", *args)
+            self.assertEqual(deletes, deleted_ids)
+            self.assertIn(manual, rows)
+            self.assertIn(dynamic, rows)
+            if dry_run:
+                self.assertEqual((code, error, rows), (0, "", before))
+                self.assertIn("2 managed entries would be removed", out)
+                self.assertFalse(logs.exists())
+                self.assertFalse(puts)
+                return
+            snapshots = list(logs.glob("remove-snapshot-*.json"))
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual(json.loads(snapshots[0].read_text())["entries"], before)
+            if fail:
+                self.assertEqual(code, 1)
+                self.assertIn("Restored managed entries", error)
+                self.assertEqual(puts, ["192.0.2.1/32"])
+                self.assertEqual(
+                    sorted(app.row_state(row) for row in rows if app.is_managed(row)),
+                    sorted(app.row_state(row) for row in before if app.is_managed(row)),
+                )
+            else:
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(rows, [row for row in before if row[".id"] not in deleted_ids])
+                self.assertFalse(puts)
+                if "192.0.2.2" in args:
+                    self.assertIn("No exact managed entry for: 192.0.2.2/32", out)
+
+    def test_remove_requires_an_explicit_selection(self):
+        with patch.object(app, "router_connection") as connect:
+            code, out, error = self.invoke("remove")
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("--all | IP/CIDR", out)
+        connect.assert_not_called()
+
+    def test_remove_rejects_all_combined_with_specific_entries(self):
+        error = io.StringIO()
+        with redirect_stderr(error), self.assertRaises(SystemExit) as exit:
+            app.main(["remove", "--all", "192.0.2.1"])
+        self.assertEqual(exit.exception.code, 2)
+        self.assertIn("Choose --all or specific IP/CIDR entries.", error.getvalue())
+
     def test_apply_updates_managed_rows_and_is_safe_to_repeat(self):
         self.exercise_apply()
 

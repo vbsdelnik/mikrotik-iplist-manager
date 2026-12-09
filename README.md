@@ -18,6 +18,7 @@ The tool runs on demand with Python 3.11 or later and uses the standard library.
 | `get [--input FILE] [--json] [CATEGORY ...]` | Build `json/ip-list.json` from IPList or a saved MikroTik export. |
 | `--config FILE check [--input FILE]` | Read `json/ip-list.json`, compare it with MikroTik, and write `json/deploy.json`. |
 | `--config FILE apply [--input FILE]` | Read `json/deploy.json`, apply the checked changes, and verify the resulting list. |
+| `--config FILE remove (--all or IP/CIDR ...) [--dry-run]` | Remove selected managed entries from MikroTik. |
 | `--config FILE check-router` | Test RouterOS read access and show the address-list entry count. |
 
 Run `./iplist_manager.py` for examples or `./iplist_manager.py COMMAND --help` for command options. Put `--config FILE` before the command.
@@ -51,6 +52,19 @@ If a default file is missing, run the preceding command to create it or pass an 
 Before modifying the router, `apply` saves a snapshot under `logs/apply-snapshot-*.json`. It adds new CIDRs before removing obsolete managed entries and reads back the result. If an update fails, it attempts to restore the previous managed entries and reports whether recovery could be verified.
 
 The tool creates `json/` as needed. Git ignores `json/` and `logs/`.
+
+### Remove managed entries
+
+Use `remove` to delete entries currently on MikroTik. Pass one or more exact IPv4 addresses or CIDRs, or use `--all` to select every managed entry. A bare IPv4 address matches its `/32` entry. A broader network containing the address remains in place.
+
+```sh
+./iplist_manager.py --config config.toml remove 192.0.2.1 --dry-run
+./iplist_manager.py --config config.toml remove 192.0.2.1
+./iplist_manager.py --config config.toml remove --all --dry-run
+./iplist_manager.py --config config.toml remove --all
+```
+
+A dry run reads the live list and prints the count. Deletion requires the RouterOS `write` policy and affects only static entries with the exact comment `iplist-manager`. The tool saves a snapshot under `logs/remove-snapshot-*.json`, verifies the remaining managed entries, and attempts recovery after a partial failure.
 
 ## RouterOS connection
 
@@ -94,5 +108,4 @@ The unit tests use sample exports and mock HTTP responses, so they can run offli
 | `status` | Show enabled categories and verify the address list on MikroTik. |
 | `enable CATEGORY [CATEGORY ...]` | Fetch newly enabled categories and apply the combined list. |
 | `disable CATEGORY [CATEGORY ...]` | Rebuild and apply the list from cached data for the remaining categories. |
-| `disable --all` | Remove all entries managed by the tool. |
 | `sync` | Fetch fresh data for all enabled categories and update the list. |
