@@ -9,7 +9,7 @@ The prototype runs on demand with Python 3.11 or later and uses the standard lib
 | Command | Description |
 | --- | --- |
 | `categories [--file FILE]` | List categories with IPv4 entries from IPList or a saved MikroTik export. |
-| `preview [--file FILE] [--against-router] [--json] [CATEGORY ...]` | Show a summary and save the full JSON report. A local export defaults to all its categories. A live request requires at least one category. |
+| `preview [--file FILE] [--against-router] [--json] [CATEGORY ...]` | Show a summary and save the full JSON report. When downloading from IPList, specify at least one category. With `--file`, specify the categories to include or leave them out to use every category in the file. |
 | `--config FILE check-router` | Read `iplist-vpn` over RouterOS REST and report the entry count. |
 
 ```sh

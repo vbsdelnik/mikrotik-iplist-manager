@@ -326,8 +326,9 @@ def main(argv=None):
         "preview",
         description=(
             f"Summarize the proposed {LIST_NAME} list and save a JSON report. "
-            "For a live IPList request, specify at least one category. With --file, "
-            "omit categories to include all categories in the export."
+            "When downloading from IPList, specify at least one category. "
+            "With --file, specify the categories to include or leave them out "
+            "to use every category in the file."
         ),
     )
     for command in (categories_parser, preview_parser):
