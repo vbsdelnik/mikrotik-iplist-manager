@@ -1,3 +1,13 @@
 /AGENTS.md
 /config.toml
 __pycache__/
+
+# Local certificates and keys
+/certs/*
+!/certs/.gitkeep
+*.crt
+*.cer
+*.pem
+*.key
+*.p12
+*.pfx

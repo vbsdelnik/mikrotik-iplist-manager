@@ -3,7 +3,7 @@ url = "https://router.example.net:443"
 username = "iplist-reader"
 password = ""
 timeout_seconds = 10
-# ca_file = "router-ca.pem"
+# ca_file = "certs/router-ca.crt"
 
 [iplist]
 url = "https://iplist.opencck.org/"

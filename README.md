@@ -37,6 +37,8 @@ For a new local configuration, copy the template with owner-only permissions. Gi
 install -m 600 config.example.toml config.toml
 ```
 
+If the router uses a private CA, save its public PEM-encoded CA certificate as `certs/router-ca.crt` and uncomment `ca_file` in `config.toml`. Git ignores the local certificate files.
+
 Set the connection values in `config.toml`, then run the check.
 
 ```sh
@@ -48,7 +50,7 @@ Set the connection values in `config.toml`, then run the check.
 | `routeros.url` | HTTPS URL with the router's DNS name or IP and optional port, such as `https://router.example.net:8443`. Use a name or IP listed in the certificate. |
 | `routeros.username` | Dedicated RouterOS account. |
 | `routeros.password` | Password for the RouterOS account. Required for `check-router`. |
-| `routeros.ca_file` | Optional PEM certificate for a private CA. Relative paths are resolved from the TOML file. The system trust store is used when this is omitted. |
+| `routeros.ca_file` | Optional PEM-encoded CA certificate, such as `certs/router-ca.crt`. Relative paths are resolved from the directory containing the TOML file. The system trust store is used when this is omitted. |
 | `routeros.timeout_seconds` | Network timeout in seconds. Defaults to 10. |
 | `iplist.url` | Optional alternate HTTPS IPList endpoint. Defaults to the public IPList service. |
 
