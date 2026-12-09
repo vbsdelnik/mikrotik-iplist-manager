@@ -37,6 +37,19 @@ By default, `preview` prints counts and saves the full report to `logs/preview.j
 
 This read-only comparison shows how many entries would be added, removed, or kept, along with the number of unmanaged entries. The JSON report includes a `router_diff` object with the details. It lists CIDRs to add, managed rows to remove or keep, and unmanaged rows for reference. A static entry is managed when its comment is exactly `iplist-manager`. Manual and dynamic entries appear under `unmanaged`, and the plan accounts for desired CIDRs using managed entries.
 
+## Apply a reviewed preview
+
+Generate a preview with `--against-router` and review its summary or JSON report. Then apply that exact report:
+
+```sh
+./iplist_manager.py --config config.toml preview --against-router ai youtube
+./iplist_manager.py --config config.toml apply --report logs/preview.json
+```
+
+`apply` requires the RouterOS `write` policy in addition to the read policies. It checks the report's RouterOS URL and verifies the managed entries still match the plan. It saves the original list to `logs/apply-snapshot-*.json`, adds new CIDRs before removing obsolete managed entries, and reads back the result. If a change fails, it attempts to restore the prior managed entries and reports whether recovery could be verified.
+
+Running the same report again after a successful apply produces no changes. Generate a fresh preview if the managed entries have changed since that report. A lock serializes applies started from the same directory.
+
 ## RouterOS connection
 
 Use HTTPS via `www-ssl` on RouterOS 7 and a dedicated account with `read,api,rest-api` policies for the prototype. RouterOS REST uses HTTP Basic authentication. [RouterOS REST API](https://manual.mikrotik.com/docs/developer-guides/rest-api/)
@@ -81,5 +94,3 @@ The unit tests use sample exports and mock HTTP responses, so they can run offli
 | `disable CATEGORY [CATEGORY ...]` | Rebuild and apply the list from cached data for the remaining categories. |
 | `disable --all` | Remove all entries managed by the tool. |
 | `sync` | Fetch fresh data for all enabled categories and update the list. |
-
-Before applying an update, the write workflow will validate the input and save a snapshot of the managed entries for recovery. Updates will be limited to entries owned by the tool in `iplist-vpn`.

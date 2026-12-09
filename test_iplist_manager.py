@@ -182,7 +182,9 @@ class PrototypeTests(unittest.TestCase):
     def test_preview_prints_counts_and_saves_details_by_default(self):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config.toml"
-            config.write_text("", encoding="utf-8")
+            config.write_text(
+                '[routeros]\nurl = "https://router.example.net"\n', encoding="utf-8"
+            )
             report = Path(temp) / "logs" / "preview.json"
             with (
                 patch.object(app, "PREVIEW_REPORT", report),
@@ -205,6 +207,74 @@ class PrototypeTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("Use --config FILE before preview", error)
         get.assert_not_called()
+
+    def test_apply_updates_managed_rows_and_is_safe_to_repeat(self):
+        self.exercise_apply()
+
+    def test_apply_rolls_back_after_an_ambiguous_delete(self):
+        self.exercise_apply(fail_delete=True)
+
+    def test_apply_rejects_a_stale_plan_before_writing(self):
+        self.exercise_apply(stale=True)
+
+    def exercise_apply(self, *, fail_delete=False, stale=False):
+        target = "https://router.example.net"
+        settings = {"url": target, "username": "writer", "password": "fake-secret"}
+        old = {".id": "*1", "list": "iplist-vpn", "address": "198.51.100.1",
+               "comment": "iplist-manager", "disabled": "true"}
+        manual = {".id": "*2", "list": "iplist-vpn", "address": "192.0.2.9"}
+        rows = [old, manual]
+        desired = ["203.0.113.1/32"]
+        plan = app.compare_router_list(desired, rows)
+        operations = []
+
+        def write(url, path, service, *, method, data=None, **options):
+            operations.append(method)
+            if method == "PUT":
+                rows.append({**data, ".id": f"*{len(operations) + 2:X}"})
+            elif method == "DELETE":
+                row_id = path.rsplit("/", 1)[-1]
+                rows[:] = [row for row in rows if row[".id"] != row_id]
+                if fail_delete and row_id == old[".id"]:
+                    raise app.ManagerError("Connection lost after delete")
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = root / "report.json"
+            report.write_text(json.dumps({
+                "router_url": target, "address_list": "iplist-vpn",
+                "cidrs": desired, "router_diff": plan,
+            }), encoding="utf-8")
+            if stale:
+                rows[0] = {**old, "address": "198.51.100.2"}
+            with (
+                patch.object(app, "PREVIEW_REPORT", root / "logs" / "preview.json"),
+                patch.object(app, "fetch_router_list", side_effect=lambda *args: list(rows)),
+                patch.object(app, "https_request", side_effect=write),
+                redirect_stdout(io.StringIO()),
+            ):
+                if stale or fail_delete:
+                    message = "changed since preview" if stale else "Restored managed entries"
+                    with self.assertRaisesRegex(app.ManagerError, message):
+                        app.apply_report(settings, root / "config.toml", report)
+                else:
+                    app.apply_report(settings, root / "config.toml", report)
+                    app.apply_report(settings, root / "config.toml", report)
+            snapshots = list((root / "logs").glob("apply-snapshot-*.json"))
+            if stale:
+                self.assertEqual((operations, snapshots), ([], []))
+                return
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual(json.loads(snapshots[0].read_text())["entries"], [old, manual])
+
+        self.assertIn(manual, rows)
+        managed = [app.row_state(row) for row in rows if app.is_managed(row)]
+        if fail_delete:
+            self.assertEqual(operations, ["PUT", "DELETE", "PUT", "DELETE"])
+            self.assertEqual(managed, [("198.51.100.1/32", True)])
+        else:
+            self.assertEqual(operations, ["PUT", "DELETE"])
+            self.assertEqual(managed, [("203.0.113.1/32", False)])
 
     def test_router_rejects_unsafe_urls_before_authentication(self):
         for value in (

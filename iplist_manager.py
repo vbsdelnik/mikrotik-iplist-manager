@@ -4,6 +4,8 @@
 
 import argparse
 import base64
+from collections import Counter
+import fcntl
 import http.client
 from ipaddress import IPv4Network, collapse_addresses
 import json
@@ -20,6 +22,8 @@ IPLIST_URL = "https://iplist.opencck.org/"
 LIST_NAME = "iplist-vpn"
 MANAGED_COMMENT = "iplist-manager"
 PREVIEW_REPORT = Path("logs/preview.json")
+ROUTER_LIST_PATH = "/rest/ip/firewall/address-list"
+ROUTER_LIST_FIELDS = ".id,list,address,comment,disabled,dynamic"
 CATEGORY = re.compile(r"[a-zA-Z0-9_-]+")
 EXPORT_HEADER = re.compile(
     r'/ip firewall address-list remove \[find list="[a-zA-Z0-9_-]+_cidr4" dynamic=no\];?'
@@ -135,17 +139,34 @@ def https_url(value, label):
 
 
 def https_get(url, target, service, *, timeout, headers=None, context=None):
+    return https_request(
+        url, target, service, timeout=timeout, headers=headers, context=context
+    )
+
+
+def https_request(url, target, service, *, timeout, headers=None, context=None,
+                  method="GET", data=None):
     connection = http.client.HTTPSConnection(
         url.hostname, url.port, timeout=timeout, context=context
     )
     try:
-        connection.request("GET", target, headers=headers or {})
+        if data is None:
+            connection.request(method, target, headers=headers or {})
+        else:
+            connection.request(
+                method,
+                target,
+                body=json.dumps(data).encode("utf-8"),
+                headers={**(headers or {}), "Content-Type": "application/json"},
+            )
         response = connection.getresponse()
-        if response.status != 200:
+        expected = {"GET": (200,), "PUT": (200, 201), "DELETE": (200, 204)}
+        if response.status not in expected[method]:
             hint = ""
             if service == "RouterOS" and response.status in (401, 403):
                 hint = " (check the credentials, REST access, and account permissions)"
-            raise ManagerError(f"{service} returned HTTP {response.status}{hint}")
+            operation = f" {method}" if method != "GET" else ""
+            raise ManagerError(f"{service}{operation} returned HTTP {response.status}{hint}")
         body = response.read(MAX_RESPONSE_BYTES + 1)
     except (OSError, http.client.HTTPException) as error:
         raise ManagerError(f"{service} request failed: {error}") from error
@@ -162,7 +183,7 @@ def fetch_iplist(settings, options):
     return https_get(url, target, "IPList", timeout=30)
 
 
-def read_router_list(settings, config_path, *, properties="list,address"):
+def router_connection(settings, config_path):
     url = https_url(settings.get("url"), "routeros.url")
     if url.path not in ("", "/"):
         raise ManagerError("routeros.url must contain only the scheme, host, and optional port")
@@ -185,15 +206,21 @@ def read_router_list(settings, config_path, *, properties="list,address"):
         context = ssl.create_default_context(cafile=str(ca_path))
 
     token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+    return url, {
+        "timeout": timeout,
+        "headers": {"Authorization": f"Basic {token}", "Accept": "application/json"},
+        "context": context,
+    }
+
+
+def read_router_list(settings, config_path, *, properties="list,address"):
+    url, options = router_connection(settings, config_path)
+    return fetch_router_list(url, options, properties)
+
+
+def fetch_router_list(url, options, properties):
     query = urlencode({"list": LIST_NAME, ".proplist": properties})
-    response = https_get(
-        url,
-        f"/rest/ip/firewall/address-list?{query}",
-        "RouterOS",
-        timeout=timeout,
-        headers={"Authorization": f"Basic {token}", "Accept": "application/json"},
-        context=context,
-    )
+    response = https_get(url, f"{ROUTER_LIST_PATH}?{query}", "RouterOS", **options)
     try:
         rows = json.loads(response)
     except json.JSONDecodeError as error:
@@ -213,6 +240,10 @@ def check_router(settings, config_path):
     return len(read_router_list(settings, config_path))
 
 
+def is_managed(row):
+    return row.get("comment") == MANAGED_COMMENT and row.get("dynamic") not in ("true", True)
+
+
 def compare_router_list(cidrs, rows):
     desired = {IPv4Network(cidr) for cidr in cidrs}
     kept_networks = set()
@@ -220,12 +251,12 @@ def compare_router_list(cidrs, rows):
     ids = set()
     for row in rows:
         row_id = row.get(".id")
-        if not isinstance(row_id, str) or not row_id or row_id in ids:
+        if not isinstance(row_id, str) or not re.fullmatch(r"\*[0-9A-Fa-f]+", row_id) or row_id in ids:
             raise ManagerError("RouterOS returned an invalid or duplicate address-list ID")
         ids.add(row_id)
 
     for row in sorted(rows, key=lambda entry: entry[".id"]):
-        if row.get("comment") != MANAGED_COMMENT or row.get("dynamic") in ("true", True):
+        if not is_managed(row):
             unmanaged.append(row)
             continue
 
@@ -250,6 +281,125 @@ def compare_router_list(cidrs, rows):
         "keep": keep,
         "unmanaged": unmanaged,
     }
+
+
+def row_state(row):
+    return str(IPv4Network(row["address"])), row.get("disabled") in ("true", True)
+
+
+def add_router_entry(url, options, cidr, *, disabled=False):
+    https_request(
+        url, ROUTER_LIST_PATH, "RouterOS", **options, method="PUT",
+        data={"list": LIST_NAME, "address": cidr, "comment": MANAGED_COMMENT,
+              "disabled": "true" if disabled else "false"},
+    )
+
+
+def remove_router_entry(url, options, row):
+    https_request(url, f"{ROUTER_LIST_PATH}/{row['.id']}", "RouterOS", **options, method="DELETE")
+
+
+def read_apply_report(path, router_url):
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ManagerError("Apply requires a valid JSON preview report") from error
+    if (
+        not isinstance(report, dict)
+        or report.get("address_list") != LIST_NAME
+        or report.get("router_url") != router_url
+        or not isinstance(report.get("router_diff"), dict)
+    ):
+        raise ManagerError("Generate a preview --against-router report for this RouterOS URL first")
+    cidrs = report.get("cidrs")
+    if not isinstance(cidrs, list) or not cidrs or any(not isinstance(cidr, str) for cidr in cidrs):
+        raise ManagerError("The preview report must contain at least one IPv4 CIDR")
+    try:
+        canonical = [str(cidr) for cidr in collapse_addresses(IPv4Network(cidr) for cidr in cidrs)]
+    except ValueError as error:
+        raise ManagerError("The preview report contains an invalid IPv4 CIDR") from error
+    if cidrs != canonical:
+        raise ManagerError("The preview report must contain sorted, aggregated IPv4 CIDRs")
+    return report
+
+
+def restore_managed_list(url, options, before, attempted_adds):
+    current = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+    compare_router_list([], current)  # Validate IDs and managed addresses before recovery.
+    prior_ids = {row[".id"] for row in before}
+    wanted = Counter(row_state(row) for row in before if is_managed(row))
+    actual = Counter(row_state(row) for row in current if is_managed(row))
+    for (cidr, disabled), count in (wanted - actual).items():
+        for _ in range(count):
+            add_router_entry(url, options, cidr, disabled=disabled)
+    extras = actual - wanted
+    for row in current:
+        if is_managed(row) and row[".id"] not in prior_ids:
+            state = row_state(row)
+            if extras[state] and state[0] in attempted_adds:
+                remove_router_entry(url, options, row)
+                extras[state] -= 1
+    restored = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+    compare_router_list([], restored)
+    if Counter(row_state(row) for row in restored if is_managed(row)) != wanted:
+        raise ManagerError("The restored managed list does not match the snapshot")
+
+
+def apply_report(settings, config_path, report_path):
+    url, options = router_connection(settings, config_path)
+    target = url.geturl().rstrip("/")
+    report = read_apply_report(report_path, target)
+    cidrs = report["cidrs"]
+    log_dir = PREVIEW_REPORT.parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with (log_dir / "apply.lock").open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ManagerError("Another apply is running in this directory") from error
+        before = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+        diff = compare_router_list(cidrs, before)
+        if not (diff["add"] or diff["remove"]):
+            print(f"{LIST_NAME} is up to date. No changes.")
+            return
+        if any(diff[key] != report["router_diff"].get(key) for key in ("add", "remove", "keep")):
+            raise ManagerError("RouterOS entries changed since preview. Generate a fresh report.")
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=log_dir, prefix="apply-snapshot-",
+            suffix=".json", delete=False,
+        ) as file:
+            snapshot = file.name
+            json.dump({"router_url": target, "address_list": LIST_NAME, "entries": before}, file, indent=2)
+            file.write("\n")
+        attempted_adds = set()
+        try:
+            for cidr in diff["add"]:
+                attempted_adds.add(cidr)
+                add_router_entry(url, options, cidr)
+            if diff["remove"]:
+                current = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+                by_id = {row[".id"]: row for row in current if ".id" in row}
+                if any(by_id.get(row[".id"]) != row for row in diff["remove"]):
+                    raise ManagerError("A planned removal changed during apply")
+                for row in diff["remove"]:
+                    remove_router_entry(url, options, row)
+            after = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
+            remaining = compare_router_list(cidrs, after)
+            if remaining["add"] or remaining["remove"]:
+                raise ManagerError("RouterOS verification did not match the applied report")
+        except (ManagerError, OSError, UnicodeError, KeyboardInterrupt) as error:
+            reason = str(error) or "Interrupted"
+            try:
+                restore_managed_list(url, options, before, attempted_adds)
+            except (ManagerError, OSError, UnicodeError) as recovery_error:
+                raise ManagerError(
+                    f"Apply failed: {reason}. Rollback could not be verified: {recovery_error}. "
+                    f"Snapshot: {snapshot}"
+                ) from error
+            raise ManagerError(f"Apply failed: {reason}. Restored managed entries. Snapshot: {snapshot}") from error
+
+        print(f"Applied {LIST_NAME}: {len(diff['add']):,} added, {len(diff['remove']):,} removed.")
+        print(f"Snapshot: {snapshot}")
 
 
 def save_preview_report(plan):
@@ -294,7 +444,8 @@ def main(argv=None):
             "Commands:\n"
             "  categories     Show available categories.\n"
             f"  preview        Summarize the proposed {LIST_NAME} list and save a report.\n"
-            f"  check-router   Test RouterOS read access and count entries in {LIST_NAME}."
+            f"  check-router   Test RouterOS read access and count entries in {LIST_NAME}.\n"
+            f"  apply          Apply a reviewed preview report to {LIST_NAME}."
         ),
         epilog=(
             "Examples:\n"
@@ -359,6 +510,11 @@ def main(argv=None):
             "Use --config FILE before check-router to specify the RouterOS settings."
         ),
     )
+    apply_parser = commands.add_parser(
+        "apply", description="Apply a saved preview --against-router report and verify RouterOS."
+    )
+    apply_parser.add_argument("--report", type=Path, metavar="FILE", required=True,
+                              help="Path to the reviewed JSON report.")
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         parser.print_help()
@@ -368,7 +524,12 @@ def main(argv=None):
     try:
         if args.command == "preview" and args.against_router and args.config is None:
             raise ManagerError("Use --config FILE before preview to compare with RouterOS")
+        if args.command == "apply" and args.config is None:
+            raise ManagerError("Use --config FILE before apply to specify RouterOS")
         config = read_config(args.config)
+        if args.command == "apply":
+            apply_report(config.get("routeros", {}), args.config, args.report)
+            return 0
         if args.command == "check-router":
             count = check_router(config.get("routeros", {}), args.config)
             print(f"RouterOS REST read succeeded. {LIST_NAME}: {count} entries.")
@@ -403,8 +564,9 @@ def main(argv=None):
             rows = read_router_list(
                 config.get("routeros", {}),
                 args.config,
-                properties=".id,list,address,comment,disabled,dynamic",
+                properties=ROUTER_LIST_FIELDS,
             )
+            plan["router_url"] = https_url(config["routeros"]["url"], "routeros.url").geturl().rstrip("/")
             plan["router_diff"] = compare_router_list(plan["cidrs"], rows)
         if args.json:
             print(json.dumps(plan, indent=2))
