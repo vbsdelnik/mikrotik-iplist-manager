@@ -53,6 +53,8 @@ Before modifying the router, `apply` saves a snapshot under `logs/apply-snapshot
 
 The tool creates `json/` as needed. Git ignores `json/` and `logs/`.
 
+`apply` and `remove` send their REST requests in order over a shared HTTPS connection. RouterOS still processes each change individually, and the tool verifies the final list after the series finishes.
+
 ### Remove managed entries
 
 Use `remove` to delete entries currently on MikroTik. Pass one or more exact IPv4 addresses or CIDRs, or use `--all` to select every managed entry. A bare IPv4 address matches its `/32` entry. A broader network containing the address remains in place.

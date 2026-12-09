@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import iplist_manager as app
@@ -366,6 +366,40 @@ class PrototypeTests(unittest.TestCase):
             app.main(["remove", "--all", "192.0.2.1"])
         self.assertEqual(exit.exception.code, 2)
         self.assertIn("Choose --all or specific IP/CIDR entries.", error.getvalue())
+
+    def test_router_update_reuses_one_connection_for_writes_and_verification(self):
+        def row(row_id, address):
+            return {".id": row_id, "list": "iplist-vpn", "address": address, "comment": "iplist-manager"}
+
+        def reply(status, payload=None):
+            content = b"" if payload is None else json.dumps(payload).encode("utf-8")
+            return Mock(status=status, **{"read.return_value": content})
+
+        before = [row("*1", "192.0.2.1"), row("*2", "192.0.2.2")]
+        after = [row("*3", "192.0.2.3"), row("*4", "192.0.2.4")]
+        settings = {"url": "https://router.example.net", "username": "writer", "password": "fake-secret"}
+        url, options = app.router_connection(settings, Path("config.toml"))
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(app.http.client, "HTTPSConnection") as https,
+        ):
+            connection = https.return_value
+            connection.getresponse.side_effect = [
+                reply(201), reply(201), reply(200, before + after),
+                reply(204), reply(204), reply(200, after),
+            ]
+            with patch.object(app, "APPLY_LOG_DIR", Path(temp)):
+                app.update_router_list(
+                    url, options, before,
+                    add=["192.0.2.3/32", "192.0.2.4/32"], remove=before, operation="apply",
+                )
+        https.assert_called_once_with("router.example.net", None, timeout=10, context=options["context"])
+        self.assertEqual(
+            [request.args[0] for request in connection.request.call_args_list],
+            ["PUT", "PUT", "GET", "DELETE", "DELETE", "GET"],
+        )
+        self.assertEqual(connection.getresponse.call_count, 6)
+        connection.close.assert_called_once()
 
     def test_apply_updates_managed_rows_and_is_safe_to_repeat(self):
         self.exercise_apply()

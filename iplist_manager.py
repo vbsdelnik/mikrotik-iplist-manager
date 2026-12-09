@@ -5,7 +5,7 @@
 import argparse
 import base64
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import fcntl
 from hashlib import sha256
 import http.client
@@ -151,17 +151,20 @@ def https_url(value, label):
     return url
 
 
-def https_get(url, target, service, *, timeout, headers=None, context=None):
+def https_get(url, target, service, *, timeout, headers=None, context=None, connection=None):
     return https_request(
-        url, target, service, timeout=timeout, headers=headers, context=context
+        url, target, service, timeout=timeout, headers=headers, context=context,
+        connection=connection,
     )
 
 
 def https_request(url, target, service, *, timeout, headers=None, context=None,
-                  method="GET", data=None):
-    connection = http.client.HTTPSConnection(
-        url.hostname, url.port, timeout=timeout, context=context
-    )
+                  method="GET", data=None, connection=None):
+    owns_connection = connection is None
+    if owns_connection:
+        connection = http.client.HTTPSConnection(
+            url.hostname, url.port, timeout=timeout, context=context
+        )
     try:
         if data is None:
             connection.request(method, target, headers=headers or {})
@@ -184,7 +187,8 @@ def https_request(url, target, service, *, timeout, headers=None, context=None,
     except (OSError, http.client.HTTPException) as error:
         raise ManagerError(f"{service} request failed: {error}") from error
     finally:
-        connection.close()
+        if owns_connection:
+            connection.close()
     if len(body) > MAX_RESPONSE_BYTES:
         raise ManagerError(f"{service} response is too large")
     return body.decode("utf-8-sig")
@@ -388,25 +392,29 @@ def update_router_list(url, options, before, *, add, remove, operation):
         file.write("\n")
     attempted_adds = set()
     try:
-        for cidr in add:
-            attempted_adds.add(cidr)
-            add_router_entry(url, options, cidr)
-        if remove:
-            current = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
-            by_id = {row[".id"]: row for row in current if ".id" in row}
-            if any(by_id.get(row[".id"]) != row for row in remove):
-                raise ManagerError("A planned removal changed before deletion")
-            for row in remove:
-                remove_router_entry(url, options, row)
-        after = fetch_router_list(url, options, ROUTER_LIST_FIELDS)
-        compare_router_list([], after)
-        removed_ids = {row[".id"] for row in remove}
-        expected = Counter(
-            row_state(row) for row in before if is_managed(row) and row[".id"] not in removed_ids
-        )
-        expected.update((cidr, False) for cidr in add)
-        if Counter(row_state(row) for row in after if is_managed(row)) != expected:
-            raise ManagerError("RouterOS verification did not match the requested changes")
+        with closing(http.client.HTTPSConnection(
+            url.hostname, url.port, timeout=options["timeout"], context=options["context"]
+        )) as connection:
+            request_options = {**options, "connection": connection}
+            for cidr in add:
+                attempted_adds.add(cidr)
+                add_router_entry(url, request_options, cidr)
+            if remove:
+                current = fetch_router_list(url, request_options, ROUTER_LIST_FIELDS)
+                by_id = {row[".id"]: row for row in current if ".id" in row}
+                if any(by_id.get(row[".id"]) != row for row in remove):
+                    raise ManagerError("A planned removal changed before deletion")
+                for row in remove:
+                    remove_router_entry(url, request_options, row)
+            after = fetch_router_list(url, request_options, ROUTER_LIST_FIELDS)
+            compare_router_list([], after)
+            removed_ids = {row[".id"] for row in remove}
+            expected = Counter(
+                row_state(row) for row in before if is_managed(row) and row[".id"] not in removed_ids
+            )
+            expected.update((cidr, False) for cidr in add)
+            if Counter(row_state(row) for row in after if is_managed(row)) != expected:
+                raise ManagerError("RouterOS verification did not match the requested changes")
     except (ManagerError, OSError, UnicodeError, KeyboardInterrupt) as error:
         reason = str(error) or "Interrupted"
         try:
