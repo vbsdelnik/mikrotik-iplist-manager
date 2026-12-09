@@ -17,6 +17,7 @@ from urllib.parse import urlencode, urlsplit
 
 IPLIST_URL = "https://iplist.opencck.org/"
 LIST_NAME = "iplist-vpn"
+MANAGED_COMMENT = "iplist-manager"
 CATEGORY = re.compile(r"[a-zA-Z0-9_-]+")
 EXPORT_HEADER = re.compile(
     r'/ip firewall address-list remove \[find list="[a-zA-Z0-9_-]+_cidr4" dynamic=no\];?'
@@ -159,7 +160,7 @@ def fetch_iplist(settings, options):
     return https_get(url, target, "IPList", timeout=30)
 
 
-def check_router(settings, config_path):
+def read_router_list(settings, config_path, *, properties="list,address"):
     url = https_url(settings.get("url"), "routeros.url")
     if url.path not in ("", "/"):
         raise ManagerError("routeros.url must contain only the scheme, host, and optional port")
@@ -182,7 +183,7 @@ def check_router(settings, config_path):
         context = ssl.create_default_context(cafile=str(ca_path))
 
     token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
-    query = urlencode({"list": LIST_NAME, ".proplist": "list,address"})
+    query = urlencode({"list": LIST_NAME, ".proplist": properties})
     response = https_get(
         url,
         f"/rest/ip/firewall/address-list?{query}",
@@ -203,7 +204,50 @@ def check_router(settings, config_path):
         for row in rows
     ):
         raise ManagerError("RouterOS returned an unexpected address list")
-    return len(rows)
+    return rows
+
+
+def check_router(settings, config_path):
+    return len(read_router_list(settings, config_path))
+
+
+def compare_router_list(cidrs, rows):
+    desired = {IPv4Network(cidr) for cidr in cidrs}
+    kept_networks = set()
+    keep, remove, unmanaged = [], [], []
+    ids = set()
+    for row in rows:
+        row_id = row.get(".id")
+        if not isinstance(row_id, str) or not row_id or row_id in ids:
+            raise ManagerError("RouterOS returned an invalid or duplicate address-list ID")
+        ids.add(row_id)
+
+    for row in sorted(rows, key=lambda entry: entry[".id"]):
+        if row.get("comment") != MANAGED_COMMENT or row.get("dynamic") in ("true", True):
+            unmanaged.append(row)
+            continue
+
+        try:
+            network = IPv4Network(row["address"])
+        except ValueError as error:
+            raise ManagerError("RouterOS returned an invalid IPv4 address in a managed entry") from error
+
+        if (
+            row.get("disabled") in ("true", True)
+            or network not in desired
+            or network in kept_networks
+        ):
+            remove.append(row)
+        else:
+            keep.append(row)
+            kept_networks.add(network)
+
+    return {
+        "add": [str(network) for network in sorted(desired - kept_networks)],
+        "remove": remove,
+        "keep": keep,
+        "unmanaged": unmanaged,
+    }
 
 
 def main(argv=None):
@@ -224,6 +268,7 @@ def main(argv=None):
             "Examples:\n"
             f"  {program} categories\n"
             f"  {program} preview ai youtube\n"
+            f"  {program} --config config.toml preview --against-router ai youtube\n"
             f"  {program} --config config.toml check-router\n\n"
             "Offline preview from a saved IPList export in MikroTik format:\n"
             f"  {program} preview --file ip-list-compress.txt\n\n"
@@ -236,7 +281,7 @@ def main(argv=None):
         "--config",
         type=Path,
         metavar="FILE",
-        help="Read settings from a TOML file. Required for check-router.",
+        help="Read TOML settings. Required for check-router and preview --against-router.",
     )
     commands = parser.add_subparsers(
         dest="command", required=True, prog=program, help=argparse.SUPPRESS
@@ -261,6 +306,11 @@ def main(argv=None):
             help="Use a saved IPList export in MikroTik format as offline input.",
         )
     preview_parser.add_argument(
+        "--against-router",
+        action="store_true",
+        help="Compare the preview with the live MikroTik list over HTTPS. Requires --config.",
+    )
+    preview_parser.add_argument(
         "categories", nargs="*", metavar="CATEGORY", help="IPv4 category names to include."
     )
     commands.add_parser(
@@ -278,6 +328,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "preview" and args.against_router and args.config is None:
+            raise ManagerError("Use --config FILE before preview to compare with RouterOS")
         config = read_config(args.config)
         if args.command == "check-router":
             count = check_router(config.get("routeros", {}), args.config)
@@ -308,7 +360,15 @@ def main(argv=None):
             networks = parse_export(fetch_iplist(iplist, options))
             if networks.keys() - categories:
                 raise ManagerError("IPList returned categories outside the requested set")
-        print(json.dumps(preview(networks, categories), indent=2))
+        plan = preview(networks, categories)
+        if args.against_router:
+            rows = read_router_list(
+                config.get("routeros", {}),
+                args.config,
+                properties=".id,list,address,comment,disabled,dynamic",
+            )
+            plan["router_diff"] = compare_router_list(plan["cidrs"], rows)
+        print(json.dumps(plan, indent=2))
         return 0
     except (ManagerError, OSError, UnicodeError, tomllib.TOMLDecodeError) as error:
         print(f"Error: {error}", file=sys.stderr)

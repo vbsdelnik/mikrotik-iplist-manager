@@ -9,7 +9,7 @@ The prototype runs on demand with Python 3.11 or later and uses the standard lib
 | Command | Description |
 | --- | --- |
 | `categories [--file FILE]` | List categories with IPv4 entries from IPList or a saved MikroTik export. |
-| `preview [--file FILE] [CATEGORY ...]` | Generate JSON with the proposed CIDRs and coverage statistics. A local export defaults to all its categories. A live request requires at least one category. |
+| `preview [--file FILE] [--against-router] [CATEGORY ...]` | Generate JSON with the proposed CIDRs and coverage statistics. A local export defaults to all its categories. A live request requires at least one category. |
 | `--config FILE check-router` | Read `iplist-vpn` over RouterOS REST and report the entry count. |
 
 ```sh
@@ -26,6 +26,14 @@ Use `--file` with `categories` or `preview` to work offline or reproduce a resul
 Run `./iplist_manager.py` or `./iplist_manager.py --help` to see the available commands and examples. Run `./iplist_manager.py COMMAND --help` for command-specific options. Put `--config FILE` before the command.
 
 The preview combines duplicates, nested networks, and adjacent CIDRs where possible. It compares IPv4 address ranges before and after aggregation to verify that the exact set of covered addresses is preserved. The live preview uses IPList's MikroTik CIDRv4 export, including IPList's default substitutions. [IPList](https://github.com/rekryt/iplist)
+
+## Compare a preview with MikroTik
+
+```sh
+./iplist_manager.py --config config.toml preview --against-router ai youtube
+```
+
+This read-only comparison adds a `router_diff` object to the JSON preview. It lists CIDRs to add, managed rows to remove or keep, and unmanaged rows for reference. A static entry is managed when its comment is exactly `iplist-manager`. Manual and dynamic entries appear under `unmanaged`, and the plan accounts for desired CIDRs using managed entries.
 
 ## RouterOS connection
 

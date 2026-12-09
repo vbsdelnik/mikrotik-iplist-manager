@@ -135,6 +135,56 @@ class PrototypeTests(unittest.TestCase):
             self.assertEqual(credentials, b"reader:fake-secret")
             connection.close.assert_called_once()
 
+    def test_preview_compares_managed_entries_and_preserves_unmanaged_rows(self):
+        def row(row_id, address, **fields):
+            return {".id": row_id, "list": "iplist-vpn", "address": address, **fields}
+
+        keep = row("*1", "192.0.2.0/24", comment="iplist-manager")
+        duplicate = row("*2", "192.0.2.0/24", comment="iplist-manager")
+        stale = row("*3", "198.51.100.0/24", comment="iplist-manager")
+        disabled = row("*4", "203.0.113.8", comment="iplist-manager", disabled="true")
+        manual = row("*5", "example.net", comment="manual")
+        dynamic = row("*6", "203.0.113.8", comment="iplist-manager", dynamic="true")
+        result = app.compare_router_list(
+            ["192.0.2.0/24", "203.0.113.8/32"], [keep, duplicate, stale, disabled, manual, dynamic]
+        )
+        self.assertEqual(result["add"], ["203.0.113.8/32"])
+        self.assertEqual(result["remove"], [duplicate, stale, disabled])
+        self.assertEqual(result["keep"], [keep])
+        self.assertEqual(result["unmanaged"], [manual, dynamic])
+
+    def test_preview_against_router_reads_list_and_returns_diff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.toml"
+            config.write_text(
+                '[routeros]\nurl = "https://router.example.net"\n'
+                'username = "reader"\npassword = "fake-secret"\n',
+                encoding="utf-8",
+            )
+            export = Path(temp) / "export.rsc"
+            export.write_text(EXPORT, encoding="utf-8")
+            managed = [{".id": "*1", "list": "iplist-vpn", "address": "192.0.2.0/24",
+                        "comment": "iplist-manager"}]
+            with patch.object(app, "https_get", return_value=json.dumps(managed)) as get:
+                code, out, error = self.invoke(
+                    "--config", str(config), "preview", "--against-router", "--file", str(export)
+                )
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(json.loads(out)["router_diff"], {
+            "add": [], "remove": [], "keep": managed, "unmanaged": []
+        })
+        get.assert_called_once()
+        self.assertEqual(parse_qs(urlsplit(get.call_args.args[1]).query), {
+            "list": ["iplist-vpn"], ".proplist": [".id,list,address,comment,disabled,dynamic"]
+        })
+
+    def test_preview_against_router_requires_config_before_network_access(self):
+        with patch.object(app, "https_get") as get:
+            code, out, error = self.invoke("preview", "--against-router", "ai")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("Use --config FILE before preview", error)
+        get.assert_not_called()
+
     def test_router_rejects_unsafe_urls_before_authentication(self):
         for value in (
             "http://router.example.net",
