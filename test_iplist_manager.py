@@ -94,6 +94,24 @@ class PrototypeTests(unittest.TestCase):
             {"format": ["mikrotik"], "data": ["cidr4"], "group": ["ai", "youtube"]},
         )
 
+    def test_get_all_downloads_full_export_once_without_a_group_filter(self):
+        with patch.object(app, "https_get", return_value=EXPORT) as fetch:
+            code, out, error = self.invoke("get", "--all", "--json")
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual(set(json.loads(out)["categories"]), {"ai", "youtube"})
+        fetch.assert_called_once()
+        self.assertEqual(parse_qs(urlsplit(fetch.call_args.args[1]).query),
+                         {"format": ["mikrotik"], "data": ["cidr4"]})
+
+    def test_get_all_rejects_category_names_and_local_input(self):
+        with patch.object(app, "https_get") as fetch:
+            for args in (("youtube",), ("--input", "export.rsc")):
+                with self.subTest(args=args):
+                    code, out, error = self.invoke("get", "--all", *args)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn("Use --all on its own or with --json", error)
+        fetch.assert_not_called()
+
     def test_get_requires_categories_for_download_before_using_network(self):
         with patch.object(app, "https_get") as get:
             code, out, error = self.invoke("get")

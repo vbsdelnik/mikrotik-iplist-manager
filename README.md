@@ -16,7 +16,7 @@ The tool runs on demand with Python 3.11 or later and uses the standard library.
 | Command | Description |
 | --- | --- |
 | `sets [--file FILE]` | List IPList resource sets from IPList or a saved MikroTik export. |
-| `get [--input FILE] [--json] [CATEGORY ...]` | Build `json/ip-list.json` from IPList or a saved MikroTik export. |
+| `get [--all | --input FILE] [--json] [CATEGORY ...]` | Build `json/ip-list.json` from IPList or a saved MikroTik export. |
 | `--config FILE check [--input FILE]` | Read `json/ip-list.json`, compare it with MikroTik, and write `json/deploy.json`. |
 | `--config FILE apply [--input FILE]` | Read `json/deploy.json`, apply the checked changes, and verify the resulting list. |
 | `--config FILE remove (--all or IP/CIDR ...) [--dry-run]` | Remove selected managed entries from MikroTik. |
@@ -26,7 +26,14 @@ Run `./iplist_manager.py` for examples or `./iplist_manager.py COMMAND --help` f
 
 ### Get an IP list
 
-With no `--input`, `get` downloads IPList's MikroTik CIDRv4 export and requires at least one named category. To work offline, pass a saved export in MikroTik format:
+For a download, name the categories to include or use `--all` to fetch the full IPv4 export in one request.
+
+```sh
+./iplist_manager.py get ai youtube
+./iplist_manager.py get --all
+```
+
+`--all` can be used with `--json`. Use `--input` for a saved export in MikroTik format:
 
 ```sh
 ./iplist_manager.py get --input ip-list-compress.txt

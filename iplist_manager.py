@@ -569,6 +569,7 @@ def main(argv=None):
             "Examples:\n"
             f"  {program} sets\n"
             f"  {program} get ai youtube\n"
+            f"  {program} get --all\n"
             f"  {program} --config config.toml check\n"
             f"  {program} --config config.toml apply\n"
             f"  {program} --config config.toml remove --all --dry-run\n"
@@ -600,13 +601,17 @@ def main(argv=None):
         "get",
         description=(
             f"Build {IP_LIST_PATH} from IPList or a saved MikroTik export. "
-            "For a download, specify at least one category. With --input and no category "
-            "arguments, all categories in the file are included."
+            "Specify categories to download, or use --all for the full IPv4 export. "
+            "With --input and no category arguments, all categories in the file are included."
         ),
     )
     get_parser.add_argument(
         "--input", type=Path, metavar="FILE",
         help="Read a saved IPList export in MikroTik format without using the network.",
+    )
+    get_parser.add_argument(
+        "--all", action="store_true",
+        help="Download all IPv4 categories from IPList in one request.",
     )
     get_parser.add_argument(
         "--json", action="store_true",
@@ -698,6 +703,8 @@ def main(argv=None):
             return 0
 
         categories = set(args.categories)
+        if args.all and (categories or args.input is not None):
+            raise ManagerError("Use --all on its own or with --json. To read a full local export, use --input FILE.")
         if any(not CATEGORY.fullmatch(name) for name in categories):
             raise ManagerError("Category names may contain letters, digits, hyphens, and underscores")
         if args.input is not None:
@@ -707,12 +714,17 @@ def main(argv=None):
                 raise ManagerError(f"Could not use {args.input} as a MikroTik export: {error}") from error
             categories = categories or set(networks)
         else:
-            if not categories:
-                raise ManagerError("Specify at least one category to download, or use --input FILE for a saved MikroTik export")
+            if not categories and not args.all:
+                raise ManagerError(
+                    "Specify at least one category to download, use --all for every category, "
+                    "or use --input FILE for a saved MikroTik export"
+                )
             options = [("format", "mikrotik"), ("data", "cidr4")]
             options.extend(("group", name) for name in sorted(categories))
             networks = parse_export(fetch_iplist(iplist, options))
-            if networks.keys() - categories:
+            if args.all:
+                categories = set(networks)
+            elif networks.keys() - categories:
                 raise ManagerError("IPList returned categories outside the requested set")
         plan = build_ip_list(networks, categories)
         if args.json:
