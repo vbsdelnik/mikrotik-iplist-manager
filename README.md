@@ -9,7 +9,9 @@ The prototype runs on demand with Python 3.11 or later and uses the standard lib
 | Command | Description |
 | --- | --- |
 | `categories [--file FILE]` | List categories with IPv4 entries from IPList or a saved MikroTik export. |
-| `preview [--file FILE] [--against-router] [--json] [CATEGORY ...]` | Show a summary and save the full JSON report. When downloading from IPList, specify at least one category. With `--file`, specify the categories to include or leave them out to use every category in the file. |
+| `preview [--file FILE] [--json] [CATEGORY ...]` | Show a summary and save the full JSON report. When downloading from IPList, specify at least one category. With `--file`, specify the categories to include or leave them out to use every category in the file. |
+| `--config FILE check [--report FILE]` | Compare the preview report with MikroTik and save the checked plan. |
+| `--config FILE apply --report FILE` | Apply a checked plan and verify the resulting list. |
 | `--config FILE check-router` | Read `iplist-vpn` over RouterOS REST and report the entry count. |
 
 ```sh
@@ -32,23 +34,25 @@ By default, `preview` prints counts and saves the full report to `logs/preview.j
 ## Compare a preview with MikroTik
 
 ```sh
-./iplist_manager.py --config config.toml preview --against-router ai youtube
+./iplist_manager.py preview ai youtube
+./iplist_manager.py --config config.toml check
 ```
 
-This read-only comparison shows how many entries would be added, removed, or kept, along with the number of unmanaged entries. The JSON report includes a `router_diff` object with the details. It lists CIDRs to add, managed rows to remove or keep, and unmanaged rows for reference. A static entry is managed when its comment is exactly `iplist-manager`. Manual and dynamic entries appear under `unmanaged`, and the plan accounts for desired CIDRs using managed entries.
+`check` reads `logs/preview.json` by default. To use a different preview report, pass `check --report FILE`. It reads `iplist-vpn` from MikroTik and shows counts for entries to add, remove, or keep, plus unmanaged entries. The full plan, including `router_diff`, goes to `logs/check.json`.
 
-## Apply a reviewed preview
+A static entry is managed when its comment is exactly `iplist-manager`. Manual and dynamic entries appear under `unmanaged`, and the plan accounts for desired CIDRs using managed entries.
 
-Generate a preview with `--against-router` and review its summary or JSON report. Then apply that exact report:
+## Apply a checked report
+
+Review the output from `check`, then apply its report:
 
 ```sh
-./iplist_manager.py --config config.toml preview --against-router ai youtube
-./iplist_manager.py --config config.toml apply --report logs/preview.json
+./iplist_manager.py --config config.toml apply --report logs/check.json
 ```
 
 `apply` requires the RouterOS `write` policy in addition to the read policies. It checks the report's RouterOS URL and verifies the managed entries still match the plan. It saves the original list to `logs/apply-snapshot-*.json`, adds new CIDRs before removing obsolete managed entries, and reads back the result. If a change fails, it attempts to restore the prior managed entries and reports whether recovery could be verified.
 
-Running the same report again after a successful apply produces no changes. Generate a fresh preview if the managed entries have changed since that report. A lock serializes applies started from the same directory.
+Running the same report again after a successful apply produces no changes. Run `check` again if the managed entries have changed since that report. A lock serializes applies started from the same directory.
 
 ## RouterOS connection
 

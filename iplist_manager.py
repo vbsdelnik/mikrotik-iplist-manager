@@ -22,6 +22,7 @@ IPLIST_URL = "https://iplist.opencck.org/"
 LIST_NAME = "iplist-vpn"
 MANAGED_COMMENT = "iplist-manager"
 PREVIEW_REPORT = Path("logs/preview.json")
+CHECK_REPORT = Path("logs/check.json")
 ROUTER_LIST_PATH = "/rest/ip/firewall/address-list"
 ROUTER_LIST_FIELDS = ".id,list,address,comment,disabled,dynamic"
 CATEGORY = re.compile(r"[a-zA-Z0-9_-]+")
@@ -299,18 +300,13 @@ def remove_router_entry(url, options, row):
     https_request(url, f"{ROUTER_LIST_PATH}/{row['.id']}", "RouterOS", **options, method="DELETE")
 
 
-def read_apply_report(path, router_url):
+def read_report(path):
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
-        raise ManagerError("Apply requires a valid JSON preview report") from error
-    if (
-        not isinstance(report, dict)
-        or report.get("address_list") != LIST_NAME
-        or report.get("router_url") != router_url
-        or not isinstance(report.get("router_diff"), dict)
-    ):
-        raise ManagerError("Generate a preview --against-router report for this RouterOS URL first")
+        raise ManagerError(f"Invalid JSON report: {path}") from error
+    if not isinstance(report, dict) or report.get("address_list") != LIST_NAME:
+        raise ManagerError(f"The report must target {LIST_NAME}: {path}")
     cidrs = report.get("cidrs")
     if not isinstance(cidrs, list) or not cidrs or any(not isinstance(cidr, str) for cidr in cidrs):
         raise ManagerError("The preview report must contain at least one IPv4 CIDR")
@@ -348,7 +344,9 @@ def restore_managed_list(url, options, before, attempted_adds):
 def apply_report(settings, config_path, report_path):
     url, options = router_connection(settings, config_path)
     target = url.geturl().rstrip("/")
-    report = read_apply_report(report_path, target)
+    report = read_report(report_path)
+    if report.get("router_url") != target or not isinstance(report.get("router_diff"), dict):
+        raise ManagerError("Run check for this RouterOS URL before applying the report")
     cidrs = report["cidrs"]
     log_dir = PREVIEW_REPORT.parent
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -363,7 +361,7 @@ def apply_report(settings, config_path, report_path):
             print(f"{LIST_NAME} is up to date. No changes.")
             return
         if any(diff[key] != report["router_diff"].get(key) for key in ("add", "remove", "keep")):
-            raise ManagerError("RouterOS entries changed since preview. Generate a fresh report.")
+            raise ManagerError("RouterOS entries changed since preview. Run check again.")
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=log_dir, prefix="apply-snapshot-",
             suffix=".json", delete=False,
@@ -402,17 +400,17 @@ def apply_report(settings, config_path, report_path):
         print(f"Snapshot: {snapshot}")
 
 
-def save_preview_report(plan):
-    PREVIEW_REPORT.parent.mkdir(parents=True, exist_ok=True)
+def save_report(report, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
     file = NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=PREVIEW_REPORT.parent, delete=False
+        mode="w", encoding="utf-8", dir=path.parent, delete=False
     )
     temporary_path = Path(file.name)
     try:
         with file:
-            json.dump(plan, file, indent=2)
+            json.dump(report, file, indent=2)
             file.write("\n")
-        temporary_path.replace(PREVIEW_REPORT)
+        temporary_path.replace(path)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -423,13 +421,23 @@ def print_preview_summary(plan):
     print(f"Categories ({len(plan['categories'])}): {categories}")
     print(f"CIDR entries: {plan['input_entries']:,} input, {plan['output_entries']:,} proposed")
     print(f"IPv4 address coverage: {plan['covered_ipv4_addresses']:,}")
-    if "router_diff" in plan:
-        diff = plan["router_diff"]
-        print(
-            f"RouterOS plan: {len(diff['add']):,} to add, {len(diff['remove']):,} to remove, "
-            f"{len(diff['keep']):,} to keep, {len(diff['unmanaged']):,} unmanaged"
-        )
     print(f"Full report: {PREVIEW_REPORT}")
+
+
+def check_report(settings, config_path, report_path):
+    plan = read_report(report_path)
+    rows = read_router_list(settings, config_path, properties=ROUTER_LIST_FIELDS)
+    plan["router_url"] = https_url(settings["url"], "routeros.url").geturl().rstrip("/")
+    diff = compare_router_list(plan["cidrs"], rows)
+    plan["router_diff"] = diff
+    save_report(plan, CHECK_REPORT)
+    print(f"Address list: {LIST_NAME}")
+    print(f"RouterOS: {plan['router_url']}")
+    print(
+        f"RouterOS plan: {len(diff['add']):,} to add, {len(diff['remove']):,} to remove, "
+        f"{len(diff['keep']):,} to keep, {len(diff['unmanaged']):,} unmanaged"
+    )
+    print(f"Full report: {CHECK_REPORT}")
 
 
 def main(argv=None):
@@ -444,14 +452,16 @@ def main(argv=None):
             "Commands:\n"
             "  categories     Show available categories.\n"
             f"  preview        Summarize the proposed {LIST_NAME} list and save a report.\n"
-            f"  check-router   Test RouterOS read access and count entries in {LIST_NAME}.\n"
-            f"  apply          Apply a reviewed preview report to {LIST_NAME}."
+            f"  check          Compare a preview report with {LIST_NAME} on MikroTik.\n"
+            f"  apply          Apply a checked report to {LIST_NAME}.\n"
+            "  check-router   Test RouterOS read access."
         ),
         epilog=(
             "Examples:\n"
             f"  {program} categories\n"
             f"  {program} preview ai youtube\n"
-            f"  {program} --config config.toml preview --against-router ai youtube\n"
+            f"  {program} --config config.toml check\n"
+            f"  {program} --config config.toml apply --report logs/check.json\n"
             f"  {program} --config config.toml check-router\n\n"
             "Offline preview from a saved IPList export in MikroTik format:\n"
             f"  {program} preview --file ip-list-compress.txt\n\n"
@@ -464,7 +474,7 @@ def main(argv=None):
         "--config",
         type=Path,
         metavar="FILE",
-        help="Read TOML settings. Required for check-router and preview --against-router.",
+        help="Read TOML settings. Required for check, apply, and check-router.",
     )
     commands = parser.add_subparsers(
         dest="command", required=True, prog=program, help=argparse.SUPPRESS
@@ -490,11 +500,6 @@ def main(argv=None):
             help="Use a saved IPList export in MikroTik format as offline input.",
         )
     preview_parser.add_argument(
-        "--against-router",
-        action="store_true",
-        help="Compare the preview with the live MikroTik list over HTTPS. Requires --config.",
-    )
-    preview_parser.add_argument(
         "--json",
         action="store_true",
         help="Print the full JSON report to stdout instead of saving it to logs/preview.json.",
@@ -510,11 +515,18 @@ def main(argv=None):
             "Use --config FILE before check-router to specify the RouterOS settings."
         ),
     )
+    check_parser = commands.add_parser(
+        "check", description="Compare a preview report with MikroTik and save logs/check.json."
+    )
+    check_parser.add_argument(
+        "--report", type=Path, metavar="FILE", default=PREVIEW_REPORT,
+        help="Path to the preview report (default: logs/preview.json).",
+    )
     apply_parser = commands.add_parser(
-        "apply", description="Apply a saved preview --against-router report and verify RouterOS."
+        "apply", description="Apply a saved check report and verify RouterOS."
     )
     apply_parser.add_argument("--report", type=Path, metavar="FILE", required=True,
-                              help="Path to the reviewed JSON report.")
+                              help="Path to the reviewed check report (usually logs/check.json).")
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
         parser.print_help()
@@ -522,11 +534,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "preview" and args.against_router and args.config is None:
-            raise ManagerError("Use --config FILE before preview to compare with RouterOS")
-        if args.command == "apply" and args.config is None:
-            raise ManagerError("Use --config FILE before apply to specify RouterOS")
+        if args.command in ("check", "apply") and args.config is None:
+            raise ManagerError(f"Use --config FILE before {args.command} to specify RouterOS")
         config = read_config(args.config)
+        if args.command == "check":
+            check_report(config.get("routeros", {}), args.config, args.report)
+            return 0
         if args.command == "apply":
             apply_report(config.get("routeros", {}), args.config, args.report)
             return 0
@@ -560,18 +573,10 @@ def main(argv=None):
             if networks.keys() - categories:
                 raise ManagerError("IPList returned categories outside the requested set")
         plan = preview(networks, categories)
-        if args.against_router:
-            rows = read_router_list(
-                config.get("routeros", {}),
-                args.config,
-                properties=ROUTER_LIST_FIELDS,
-            )
-            plan["router_url"] = https_url(config["routeros"]["url"], "routeros.url").geturl().rstrip("/")
-            plan["router_diff"] = compare_router_list(plan["cidrs"], rows)
         if args.json:
             print(json.dumps(plan, indent=2))
         else:
-            save_preview_report(plan)
+            save_report(plan, PREVIEW_REPORT)
             print_preview_summary(plan)
         return 0
     except (ManagerError, OSError, UnicodeError, tomllib.TOMLDecodeError) as error:

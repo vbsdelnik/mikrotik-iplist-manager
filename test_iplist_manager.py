@@ -153,7 +153,7 @@ class PrototypeTests(unittest.TestCase):
         self.assertEqual(result["keep"], [keep])
         self.assertEqual(result["unmanaged"], [manual, dynamic])
 
-    def test_preview_against_router_reads_list_and_returns_diff(self):
+    def test_check_reads_the_default_preview_and_saves_a_separate_router_diff(self):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config.toml"
             config.write_text(
@@ -161,17 +161,31 @@ class PrototypeTests(unittest.TestCase):
                 'username = "reader"\npassword = "fake-secret"\n',
                 encoding="utf-8",
             )
-            export = Path(temp) / "export.rsc"
-            export.write_text(EXPORT, encoding="utf-8")
+            preview_path = Path(temp) / "logs" / "preview.json"
+            check_path = preview_path.with_name("check.json")
             managed = [{".id": "*1", "list": "iplist-vpn", "address": "192.0.2.0/24",
                         "comment": "iplist-manager"}]
-            with patch.object(app, "https_get", return_value=json.dumps(managed)) as get:
-                code, out, error = self.invoke(
-                    "--config", str(config), "preview", "--against-router", "--json",
-                    "--file", str(export),
-                )
-        self.assertEqual((code, error), (0, ""))
-        self.assertEqual(json.loads(out)["router_diff"], {
+            with (
+                patch.object(app, "PREVIEW_REPORT", preview_path),
+                patch.object(app, "CHECK_REPORT", check_path),
+                patch.object(app, "fetch_iplist", return_value=EXPORT),
+                patch.object(app, "https_get", return_value=json.dumps(managed)) as get,
+            ):
+                code, out, error = self.invoke("preview", "ai", "youtube")
+                self.assertEqual((code, error), (0, ""))
+                self.assertIn(f"Full report: {preview_path}", out)
+                self.assertNotIn("192.0.2.0/24", out)
+                get.assert_not_called()
+                preview_text = preview_path.read_text(encoding="utf-8")
+                self.assertNotIn("router_diff", json.loads(preview_text))
+                code, out, error = self.invoke("--config", str(config), "check")
+                self.assertEqual((code, error), (0, ""))
+                self.assertIn("0 to add, 0 to remove, 1 to keep, 0 unmanaged", out)
+                self.assertIn(f"Full report: {check_path}", out)
+                self.assertEqual(preview_path.read_text(encoding="utf-8"), preview_text)
+                checked = json.loads(check_path.read_text(encoding="utf-8"))
+        self.assertEqual(checked["router_url"], "https://router.example.net")
+        self.assertEqual(checked["router_diff"], {
             "add": [], "remove": [], "keep": managed, "unmanaged": []
         })
         get.assert_called_once()
@@ -179,33 +193,29 @@ class PrototypeTests(unittest.TestCase):
             "list": ["iplist-vpn"], ".proplist": [".id,list,address,comment,disabled,dynamic"]
         })
 
-    def test_preview_prints_counts_and_saves_details_by_default(self):
+    def test_check_accepts_a_custom_report_path(self):
         with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "custom.json"
+            report.write_text(json.dumps({
+                "address_list": "iplist-vpn", "cidrs": ["192.0.2.0/24"],
+            }), encoding="utf-8")
             config = Path(temp) / "config.toml"
-            config.write_text(
-                '[routeros]\nurl = "https://router.example.net"\n', encoding="utf-8"
-            )
-            report = Path(temp) / "logs" / "preview.json"
+            config.write_text('[routeros]\nurl = "https://router.example.net"\n', encoding="utf-8")
+            checked = Path(temp) / "check.json"
             with (
-                patch.object(app, "PREVIEW_REPORT", report),
-                patch.object(app, "fetch_iplist", return_value=EXPORT),
+                patch.object(app, "CHECK_REPORT", checked),
                 patch.object(app, "read_router_list", return_value=[]),
             ):
-                code, out, error = self.invoke(
-                    "--config", str(config), "preview", "--against-router", "ai", "youtube"
-                )
-            payload = json.loads(report.read_text(encoding="utf-8"))
-        self.assertEqual((code, error), (0, ""))
-        self.assertIn("RouterOS plan: 1 to add, 0 to remove, 0 to keep, 0 unmanaged", out)
-        self.assertIn(f"Full report: {report}", out)
-        self.assertNotIn("192.0.2.0/24", out)
-        self.assertEqual(payload["router_diff"]["add"], ["192.0.2.0/24"])
+                code, out, error = self.invoke("--config", str(config), "check", "--report", str(report))
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("1 to add", out)
+            self.assertEqual(json.loads(checked.read_text())["router_diff"]["add"], ["192.0.2.0/24"])
 
-    def test_preview_against_router_requires_config_before_network_access(self):
+    def test_check_requires_config_before_network_access(self):
         with patch.object(app, "https_get") as get:
-            code, out, error = self.invoke("preview", "--against-router", "ai")
+            code, out, error = self.invoke("check")
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("Use --config FILE before preview", error)
+        self.assertIn("Use --config FILE before check", error)
         get.assert_not_called()
 
     def test_apply_updates_managed_rows_and_is_safe_to_repeat(self):
