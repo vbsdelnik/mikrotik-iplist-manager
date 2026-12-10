@@ -2,6 +2,8 @@
 
 Build and deploy IPv4 destination lists to MikroTik from IPList resource sets. The tool manages entries in `iplist-vpn`, which RouterOS can use as a destination match in separately configured policy-based routing (PBR) rules.
 
+IPList is a service that publishes IP addresses and CIDR ranges for themed resource sets such as `ai` and `youtube`. The available sets come from its catalog. [Data source](#data-source)
+
 ## Quick start
 
 ### 1. Get the tool
@@ -240,3 +242,10 @@ The unit tests use sample exports and mock HTTP responses, so they can run offli
 | `enable CATEGORY [CATEGORY ...]` | Fetch newly enabled categories and apply the combined list. |
 | `disable CATEGORY [CATEGORY ...]` | Rebuild and apply the list from cached data for the remaining categories. |
 | `sync` | Fetch fresh data for all enabled categories and update the list. |
+
+## Data source
+
+This project uses IPList as its source of IPv4 address ranges. Thanks to rekryt and the IPList contributors for maintaining the service.
+
+- [IPList service](https://iplist.opencck.org/)
+- [IPList source code](https://github.com/rekryt/iplist)
