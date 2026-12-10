@@ -2,7 +2,7 @@
 
 Build and deploy IPv4 destination lists to MikroTik from IPList resource sets. The tool manages entries in `iplist-vpn`, which RouterOS can use as a destination match in separately configured policy-based routing (PBR) rules.
 
-IPList is a service that publishes IP addresses and CIDR ranges for themed resource sets such as `ai` and `youtube`. The available sets come from its catalog. [Data source](#data-source)
+[IPList](#data-source) is a service that publishes IP addresses and CIDR ranges for themed resource sets such as `ai` and `youtube`. The available sets come from its catalog.
 
 ## Quick start
 
