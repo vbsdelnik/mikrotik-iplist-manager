@@ -1,9 +1,9 @@
 [routeros]
-url = "https://router.example.net:443"
-username = "iplist-reader"
+url = "https://192.168.88.1"
+username = "iplist-admin"
 password = ""
 timeout_seconds = 10
-# ca_file = "certs/router-ca.crt"
+# ca_file = "certs/iplist-ca.crt"
 
 [iplist]
 url = "https://iplist.opencck.org/"
