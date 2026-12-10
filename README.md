@@ -234,15 +234,6 @@ Each command run creates its own log under `logs/runs/`. It records the input pa
 
 The unit tests use sample exports and mock HTTP responses, so they can run offline.
 
-## Planned commands
-
-| Command | Description |
-| --- | --- |
-| `status` | Show enabled categories and verify the address list on MikroTik. |
-| `enable CATEGORY [CATEGORY ...]` | Fetch newly enabled categories and apply the combined list. |
-| `disable CATEGORY [CATEGORY ...]` | Rebuild and apply the list from cached data for the remaining categories. |
-| `sync` | Fetch fresh data for all enabled categories and update the list. |
-
 ## Data source
 
 This project uses IPList as its source of IPv4 address ranges. Thanks to rekryt and the IPList contributors for maintaining the service.
